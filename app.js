@@ -1242,6 +1242,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Antes de tocar la red: el service worker sirve la caché si no hay señal.
   initPWA();
   initInstalarPWA();
+  initCompartir();
 
   const form = $('#searchForm');
   if (form) form.addEventListener('submit', onBuscar);
@@ -1932,6 +1933,10 @@ function plantillaPerfil(a, resenas) {
           </button>
           ${wa ? `<a class="btn btn-wa btn-lg" href="${esc(wa)}" target="_blank" rel="noopener">
             <i class="fab fa-whatsapp"></i> WhatsApp</a>` : ''}
+          <button type="button" class="btn btn-outline btn-lg btn-compartir"
+                  onclick="compartir(this)" aria-expanded="false">
+            <i class="fas fa-share-nodes"></i> Compartir
+          </button>
         </div>
       </div>
     </div>
@@ -8684,4 +8689,227 @@ function marcarAsistenteDemo() {
       <b>Demostración.</b> Estas respuestas son de ejemplo, no hay una IA
       conectada todavía. El recorrido es el real: así se verá cuando se active.
     </p>`);
+}
+
+/* ===========================================================================
+   37. Compartir — el botón de las páginas públicas y el del perfil
+
+   En el celular abre el menú de compartir del propio teléfono, que ya sabe
+   qué apps tiene instaladas la persona. En la computadora ese menú del
+   sistema cambia mucho de un navegador a otro —y en algunos no existe—, así
+   que sale uno propio: WhatsApp, Facebook, LinkedIn, correo y copiar enlace.
+
+   El perfil lleva su botón junto a «Agendar» y «WhatsApp»; el resto de las
+   páginas públicas, uno flotante encima del de WhatsApp. En los paneles no
+   hay nada que compartir, y en recuperar.html la dirección lleva los tokens
+   del enlace de recuperación: ahí no sale.
+
+   QUÉ ENLACE SE COMPARTE —y por qué nunca `location.href`—:
+   - Perfil: `perfil.html?a=<slug>` del agente que se ve. Si la dirección
+     llegó sin `?a=`, la página enseña al primero de la lista, y compartir esa
+     dirección mandaría a OTRO agente el día que cambie el orden.
+   - Directorio: búsqueda, zona y ramo, y nada más. NUNCA `lat`, `lng` ni
+     `cp`: «Cerca de mí» escribe en la URL la ubicación del visitante con
+     cinco decimales —un metro de precisión—, y compartir eso sería mandarle
+     a un grupo de WhatsApp dónde vive.
+   - Todo lo demás: la página sola, sin consulta y sin `#`.
+
+   La tarjeta que pinta WhatsApp al pegar el enlace (imagen, título y texto)
+   no sale de aquí: sale de las etiquetas og: del <head> de cada página,
+   porque el robot que la arma no ejecuta JavaScript.
+   =========================================================================== */
+
+const COMPARTIR_REDES = [
+  { label: 'WhatsApp', icono: 'fab fa-whatsapp', clase: 'cmp-wa',
+    href: (d) => `https://wa.me/?text=${encodeURIComponent(`${d.text} ${d.url}`)}` },
+  { label: 'Facebook', icono: 'fab fa-facebook', clase: 'cmp-fb',
+    href: (d) => `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(d.url)}` },
+  { label: 'LinkedIn', icono: 'fab fa-linkedin', clase: 'cmp-in',
+    href: (d) => `https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(d.url)}` },
+  { label: 'Correo', icono: 'fas fa-envelope', clase: 'cmp-mail',
+    href: (d) => `mailto:?subject=${encodeURIComponent(d.title)}&body=${encodeURIComponent(`${d.text}\n\n${d.url}`)}` },
+];
+
+let MENU_COMPARTIR = null;   // { el, ancla } mientras el menú está abierto
+
+function datosCompartir() {
+  const base = location.origin + location.pathname;
+  const marca = CONFIG.MARCA || document.title;
+
+  if (PERFIL && $('#perfilRoot')) {
+    const a = PERFIL;
+    const donde = [a.zona, a.ciudad].filter(Boolean).join(', ');
+    return {
+      title: `${a.nombre} — ${marca}`,
+      // Vale lo mismo si lo manda un cliente que si lo manda el propio agente.
+      text: `Te comparto el perfil de ${a.nombre} en ${marca}${donde ? ` (${donde})` : ''}. ` +
+            'Ahí puedes ver sus reseñas y agendar una asesoría sin costo:',
+      url: `${base}?a=${encodeURIComponent(a.slug)}`,
+    };
+  }
+
+  if ($('#dirGrid')) {
+    // Los filtros de AHORA, no los de la URL con la que se llegó: el visitante
+    // pudo cambiarlos después, y lo que comparte es la lista que está viendo.
+    const p = new URLSearchParams();
+    if (FILTROS.q && !esCP(FILTROS.q)) p.set('q', FILTROS.q);
+    if (FILTROS.zona) p.set('zona', FILTROS.zona);
+    if (FILTROS.ramo) p.set('ramo', FILTROS.ramo);
+    const ramo = (RAMOS[FILTROS.ramo] || {}).label || '';
+    const titulo = (ramo || FILTROS.zona)
+      ? `Agentes${ramo ? ` de ${ramo}` : ''}${FILTROS.zona ? ` en ${FILTROS.zona}` : ''} — ${marca}`
+      : document.title;
+    return { title: titulo, text: titulo, url: base + (p.toString() ? `?${p}` : '') };
+  }
+
+  return { title: document.title, text: document.title, url: base };
+}
+
+function compartir(btn) {
+  const d = datosCompartir();
+  const tactil = window.matchMedia && matchMedia('(pointer: coarse)').matches;
+  if (navigator.share && tactil) {
+    navigator.share(d).catch((err) => {
+      // Cerrar el menú del teléfono sin elegir nada no es un error. Cualquier
+      // otro fallo —un navegador que lo anuncia y luego no lo deja usar—
+      // cae al menú propio en vez de dejar el botón muerto.
+      if (!err || err.name !== 'AbortError') abrirMenuCompartir(btn, d);
+    });
+    return;
+  }
+  if (MENU_COMPARTIR && MENU_COMPARTIR.ancla === btn) { cerrarMenuCompartir(); return; }
+  abrirMenuCompartir(btn, d);
+}
+
+function abrirMenuCompartir(btn, d) {
+  cerrarMenuCompartir();
+  const menu = document.createElement('div');
+  menu.className = 'cmp-menu';
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', 'Compartir');
+  // El correo sin target: con _blank, Chrome deja una pestaña vacía abierta.
+  menu.innerHTML = '<p class="cmp-menu-titulo">Compartir</p>' +
+    COMPARTIR_REDES.map((r) => {
+      const h = r.href(d);
+      const nueva = h.startsWith('http') ? ' target="_blank" rel="noopener"' : '';
+      return `<a role="menuitem" class="${r.clase}" href="${esc(h)}"${nueva}>
+        <i class="${r.icono}"></i>${r.label}</a>`;
+    }).join('') +
+    '<button type="button" role="menuitem" class="cmp-copiar"><i class="fas fa-link"></i>Copiar enlace</button>';
+  document.body.appendChild(menu);
+
+  MENU_COMPARTIR = { el: menu, ancla: btn };
+  btn.setAttribute('aria-expanded', 'true');
+  posicionarMenuCompartir();
+
+  menu.querySelector('.cmp-copiar').addEventListener('click', () => {
+    copiarEnlace(d.url);
+    cerrarMenuCompartir();
+  });
+  $$('a', menu).forEach((a) => a.addEventListener('click', () => setTimeout(cerrarMenuCompartir, 0)));
+  // Con teclado se entra directo a la primera opción.
+  menu.querySelector('a, button').focus({ preventScroll: true });
+}
+
+/* Debajo del botón si cabe (el del perfil está arriba); si no, encima (el
+   flotante está pegado al borde inferior). Del lado en que esté el botón.
+   Se recalcula al hacer scroll: el menú va con position:fixed y sin esto se
+   quedaría flotando donde se abrió mientras su botón se va. */
+function posicionarMenuCompartir() {
+  if (!MENU_COMPARTIR) return;
+  const { el, ancla } = MENU_COMPARTIR;
+  const r = ancla.getBoundingClientRect();
+  if (r.bottom < 0 || r.top > window.innerHeight) { cerrarMenuCompartir(); return; }
+  const w = el.offsetWidth, h = el.offsetHeight;
+  const top = (r.bottom + 8 + h <= window.innerHeight) ? r.bottom + 8 : r.top - h - 8;
+  const left = (r.left + r.width / 2 < window.innerWidth / 2) ? r.left : r.right - w;
+  el.style.top  = `${Math.max(8, top)}px`;
+  el.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, left))}px`;
+}
+
+function cerrarMenuCompartir(devolverFoco) {
+  if (!MENU_COMPARTIR) return;
+  const { el, ancla } = MENU_COMPARTIR;
+  MENU_COMPARTIR = null;
+  el.remove();
+  ancla.setAttribute('aria-expanded', 'false');
+  if (devolverFoco) ancla.focus({ preventScroll: true });
+}
+
+async function copiarEnlace(url) {
+  try {
+    await navigator.clipboard.writeText(url);
+    showToast('Enlace copiado', 'success');
+  } catch (e) {
+    // Sin permiso de portapapeles: el método viejo, que casi siempre pasa.
+    const t = document.createElement('textarea');
+    t.value = url;
+    t.setAttribute('readonly', '');
+    t.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+    document.body.appendChild(t);
+    t.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (_) { /* nada */ }
+    t.remove();
+    // Si ni eso, se enseña el enlace para copiarlo a mano.
+    showToast(ok ? 'Enlace copiado' : url, ok ? 'success' : 'info');
+  }
+}
+
+function initCompartir() {
+  // El menú se cierra al hacer clic fuera o con Esc. Con scroll no: sigue a
+  // su botón, y solo se cierra si el botón sale de la pantalla.
+  document.addEventListener('click', (e) => {
+    if (!MENU_COMPARTIR) return;
+    if (MENU_COMPARTIR.el.contains(e.target) || MENU_COMPARTIR.ancla.contains(e.target)) return;
+    cerrarMenuCompartir();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && MENU_COMPARTIR) cerrarMenuCompartir(true);
+  });
+  window.addEventListener('scroll', posicionarMenuCompartir, { passive: true });
+  window.addEventListener('resize', posicionarMenuCompartir);
+
+  // El botón flotante. El perfil ya trae el suyo en la barra de acciones.
+  const b = document.body;
+  if (b.classList.contains('panel-page') || $('#perfilRoot') || $('#recCaja')) return;
+
+  let grupo = $('.float-btns');
+  if (!grupo) {
+    grupo = document.createElement('div');
+    grupo.className = 'float-btns';
+    b.appendChild(grupo);
+  }
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'float-btn float-btn-compartir';
+  btn.setAttribute('aria-label', 'Compartir esta página');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.title = 'Compartir';
+  btn.innerHTML = '<i class="fas fa-share-nodes"></i>';
+  btn.addEventListener('click', () => compartir(btn));
+  grupo.insertBefore(btn, grupo.firstChild);
+
+  // Portada en el celular: el buscador cae a la altura de los flotantes y
+  // este botón le tapaba el «Buscar» nada más abrir. Se aparta solo mientras
+  // de verdad lo tapa —en qué teléfono pasa depende de su alto, así que se
+  // mide— y vuelve en cuanto el buscador sigue de largo.
+  const buscador = $('#searchForm');
+  if (buscador) {
+    let pendiente = false;
+    const revisar = () => {
+      pendiente = false;
+      const f = btn.getBoundingClientRect(), s = buscador.getBoundingClientRect();
+      const tapa = f.width > 0 && f.bottom > s.top && f.top < s.bottom &&
+                   f.right > s.left && f.left < s.right;
+      btn.classList.toggle('sobre-el-buscador', tapa);
+      if (tapa && MENU_COMPARTIR && MENU_COMPARTIR.ancla === btn) cerrarMenuCompartir();
+    };
+    const pedir = () => { if (!pendiente) { pendiente = true; requestAnimationFrame(revisar); } };
+    window.addEventListener('scroll', pedir, { passive: true });
+    window.addEventListener('resize', pedir);
+    // El hero se arma después de esto y empuja el buscador hacia abajo.
+    if ('ResizeObserver' in window) new ResizeObserver(pedir).observe(document.body);
+    pedir();
+  }
 }

@@ -63,6 +63,12 @@
      rebajado, para que informe sin gritar. */
   --azul-suave: #eef3fa;
 
+  /* ---- De terceros: el color de cada red en el menú de Compartir, para que
+          se reconozca de un vistazo. No son de la marca. ---- */
+  --color-whatsapp: #25D366;
+  --color-facebook: #1877F2;
+  --color-linkedin: #0A66C2;
+
   --r-sm:  6px;
   --r-md:  12px;
   --r-lg:  20px;
@@ -9597,3 +9603,73 @@ a.panel-marca:hover .logo-img { opacity: .82; transition: var(--transition); }
   color: var(--acento-dk);
 }
 .apar-ficha.en-portada { padding-bottom: 1.1rem; }
+
+/* ── Compartir ─────────────────────────────────────────────────────────────
+   El botón flotante de las páginas públicas, el de la barra del perfil y el
+   menú que abren en la computadora. En el celular se usa el del teléfono. */
+.float-btn-compartir {
+  background: var(--white);
+  color: var(--vaxti-azul);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  padding: 0;
+  cursor: pointer;
+}
+.float-btn-compartir:hover,
+.float-btn-compartir[aria-expanded="true"] {
+  background: var(--vaxti-azul);
+  color: var(--white);
+  border-color: var(--vaxti-azul);
+}
+
+/* Se aparta mientras queda encima del buscador de la portada (lo mide app.js).
+   visibility y no display: así conserva su caja y se puede seguir midiendo. */
+.float-btn-compartir.sobre-el-buscador { visibility: hidden; }
+
+/* Sobre el fondo desenfocado del perfil, un contorno sin relleno se perdía. */
+.pf-acciones .btn-compartir { background: var(--white); }
+
+.cmp-menu {
+  position: fixed;
+  z-index: 1500;               /* sobre los flotantes y el menú inferior; bajo los modales */
+  min-width: 220px;
+  padding: .35rem;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow);
+  font-family: var(--font-sans);
+}
+.cmp-menu-titulo {
+  margin: 0;
+  padding: .45rem .7rem .3rem;
+  font-size: .7rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+  color: var(--t3);
+}
+.cmp-menu a,
+.cmp-menu button {
+  display: flex; align-items: center; gap: .7rem;
+  width: 100%;
+  padding: .62rem .7rem;
+  border: 0; border-radius: var(--r-sm);
+  background: none;
+  color: var(--t1);
+  font: 500 .92rem/1.2 var(--font-sans);
+  text-align: left; text-decoration: none;
+  cursor: pointer;
+}
+.cmp-menu a:hover,
+.cmp-menu button:hover,
+.cmp-menu a:focus-visible,
+.cmp-menu button:focus-visible { background: var(--surface); outline: none; }
+.cmp-menu i { width: 1.2rem; text-align: center; font-size: 1.1rem; color: var(--t2); }
+.cmp-menu .cmp-wa i { color: var(--color-whatsapp); }
+.cmp-menu .cmp-fb i { color: var(--color-facebook); }
+.cmp-menu .cmp-in i { color: var(--color-linkedin); }
+
+/* En el celular, «Agendar» ocupa su renglón y WhatsApp y Compartir se reparten
+   el de abajo. Los tres a lo ancho alargaban el encabezado del perfil. */
+@media (max-width: 640px) {
+  .pf-acciones .btn-wa,
+  .pf-acciones .btn-compartir { flex: 1 1 0; padding-left: 1rem; padding-right: 1rem; }
+}
