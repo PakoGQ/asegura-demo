@@ -9609,19 +9609,23 @@ a.panel-marca:hover .logo-img { opacity: .82; transition: var(--transition); }
 /* ── Compartir ─────────────────────────────────────────────────────────────
    El botón flotante de las páginas públicas, el de la barra del perfil y el
    menú que abren en la computadora. En el celular se usa el del teléfono. */
+/* Naranja sólido, a petición de Paco (3-dic-2026), con el ícono en blanco como
+   el de WhatsApp. Liso y no con el degradado de «Buscar»: en un círculo de
+   52px no se distingue, y su tramo claro deja el blanco por debajo del 3:1
+   que pide un ícono (2.5 sobre --acento-lt; 3.03 sobre --acento). El hover y
+   el menú abierto oscurecen en vez de aclarar. */
 .float-btn-compartir {
-  background: var(--white);
-  color: var(--vaxti-azul);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow);
+  background: var(--acento);
+  color: var(--white);
+  border: 0;
+  box-shadow: 0 4px 18px var(--acento-glow);
   padding: 0;
   cursor: pointer;
 }
 .float-btn-compartir:hover,
 .float-btn-compartir[aria-expanded="true"] {
-  background: var(--vaxti-azul);
-  color: var(--white);
-  border-color: var(--vaxti-azul);
+  background: var(--acento-dk);
+  box-shadow: 0 6px 28px var(--acento-glow);
 }
 
 /* Se aparta mientras queda encima del buscador de la portada (lo mide app.js).
