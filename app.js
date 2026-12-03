@@ -1827,7 +1827,11 @@ async function initPerfil() {
   if (!root) return;
 
   const slug = new URLSearchParams(location.search).get('a');
-  PERFIL = AGENTES.find((a) => a.slug === slug) || AGENTES[0];
+  // Con un `?a=` que ya no está —un agente que se ocultó, se suspendió o se
+  // fue— NO se cae al primero de la lista: los agentes comparten su enlace, y
+  // el que lo abriera semanas después vería a OTRO agente y agendaría con él
+  // creyendo que era el que le recomendaron. Sin `?a=`, sí: el primero.
+  PERFIL = slug ? AGENTES.find((a) => a.slug === slug) : AGENTES[0];
 
   if (!PERFIL) {
     root.innerHTML = `<div class="dir-vacio" style="margin:3rem 1.25rem">
@@ -3722,6 +3726,7 @@ const SECCIONES_AGENTE = {
     return `
       <h1 class="admin-page-title">Hola, ${esc(YO_AGENTE.nombre.split(' ')[0])}</h1>
       <p class="admin-page-sub">Esto es lo que tienes por delante</p>
+      ${tarjetaMiPerfil()}
       <div class="kpi-grid">
         ${kpi('fa-calendar-check', 'Próximas citas', prox.length, `${mias.filter((c) => c.estado === 'pendiente').length} por confirmar`, prox.length ? 'alerta' : '')}
         ${kpi('fa-calendar-check', 'Citas atendidas', YO_AGENTE.num_citas || 0, 'histórico')}
@@ -8700,9 +8705,10 @@ function marcarAsistenteDemo() {
    que sale uno propio: WhatsApp, Facebook, LinkedIn, correo y copiar enlace.
 
    El perfil lleva su botón junto a «Agendar» y «WhatsApp»; el resto de las
-   páginas públicas, uno flotante encima del de WhatsApp. En los paneles no
-   hay nada que compartir, y en recuperar.html la dirección lleva los tokens
-   del enlace de recuperación: ahí no sale.
+   páginas públicas, uno flotante encima del de WhatsApp. En recuperar.html
+   no sale: su dirección lleva los tokens del enlace de recuperación. En el
+   panel del agente está «Compartir mi perfil» (al final de esta sección); en
+   el del Director no hay nada que compartir.
 
    QUÉ ENLACE SE COMPARTE —y por qué nunca `location.href`—:
    - Perfil: `perfil.html?a=<slug>` del agente que se ve. Si la dirección
@@ -8765,8 +8771,7 @@ function datosCompartir() {
   return { title: document.title, text: document.title, url: base };
 }
 
-function compartir(btn) {
-  const d = datosCompartir();
+function compartir(btn, d = datosCompartir()) {
   const tactil = window.matchMedia && matchMedia('(pointer: coarse)').matches;
   if (navigator.share && tactil) {
     navigator.share(d).catch((err) => {
@@ -8867,7 +8872,9 @@ function initCompartir() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && MENU_COMPARTIR) cerrarMenuCompartir(true);
   });
-  window.addEventListener('scroll', posicionarMenuCompartir, { passive: true });
+  // En fase de captura sobre el documento, no en `window`: en los paneles lo
+  // que se desplaza es el contenedor de la sección, y ese scroll no sube.
+  document.addEventListener('scroll', posicionarMenuCompartir, { capture: true, passive: true });
   window.addEventListener('resize', posicionarMenuCompartir);
 
   // El botón flotante. El perfil ya trae el suyo en la barra de acciones.
@@ -8912,4 +8919,81 @@ function initCompartir() {
     if ('ResizeObserver' in window) new ResizeObserver(pedir).observe(document.body);
     pedir();
   }
+}
+
+/* ── «Compartir mi perfil» — panel del agente ──
+
+   El enlace sale del slug del agente de la sesión, resuelto contra la
+   dirección del panel: vale igual en github.io que en un dominio propio.
+
+   Solo si su perfil está PUBLICADO. Si el Director lo ocultó o lo suspendió,
+   perfil.html no lo encuentra y el enlace no llevaría a él: se le dice, en
+   vez de dejarlo mandar un enlace que no sirve.
+
+   Se mira en SU FILA, con la misma condición que la policy pública
+   (`activo and not hidden and not suspended`), y NO buscándolo en `AGENTES`:
+   con la sesión abierta, `v_agentes_publico` le devuelve al agente su propia
+   fila aunque esté oculto —el RLS le deja leer lo suyo—, así que ahí se
+   encontraría siempre. Por lo mismo, si abre su enlace con la sesión
+   iniciada él sí se ve; un cliente, no. */
+const AVISO_SIN_PUBLICAR = 'Tu perfil no está publicado ahora mismo, así que el enlace ' +
+                           'no llevaría a ti. Pregúntale a tu director.';
+
+function miPerfilPublicado() {
+  // Las filas del demo no traen esos tres campos: cuentan como publicadas.
+  return !!YO_AGENTE && YO_AGENTE.activo !== false &&
+         !YO_AGENTE.hidden && !YO_AGENTE.suspended;
+}
+
+function datosMiPerfil() {
+  const marca = CONFIG.MARCA || document.title;
+  return {
+    title: `${YO_AGENTE.nombre} — ${marca}`,
+    // En primera persona: lo manda el propio agente.
+    text: `Te comparto mi perfil en ${marca}. Ahí puedes ver las reseñas de mis clientes ` +
+          'y agendar una asesoría conmigo sin costo:',
+    url: new URL(`perfil.html?a=${encodeURIComponent(YO_AGENTE.slug)}`, location.href).href,
+  };
+}
+
+function compartirMiPerfil(btn) {
+  if (!miPerfilPublicado()) { showToast(AVISO_SIN_PUBLICAR, 'error'); return; }
+  compartir(btn, datosMiPerfil());
+}
+
+function copiarMiPerfil() {
+  if (!miPerfilPublicado()) { showToast(AVISO_SIN_PUBLICAR, 'error'); return; }
+  copiarEnlace(datosMiPerfil().url);
+}
+
+/* La tarjeta de «Mi día». Va arriba porque ahí aterriza el agente, y en el
+   celular —donde trabaja— la barra lateral con su botón no se ve. */
+function tarjetaMiPerfil() {
+  if (!miPerfilPublicado()) {
+    return `
+      <section class="admin-card pa-mi-enlace sin-publicar">
+        <i class="fas fa-eye-slash pa-mi-enlace-ico" aria-hidden="true"></i>
+        <div class="pa-mi-enlace-txt">
+          <strong>Tu perfil no está publicado ahora mismo</strong>
+          <span>Los clientes no lo ven en el sitio, y un enlace no llevaría a ti.
+            Si no sabes por qué, pregúntale a tu director.</span>
+        </div>
+      </section>`;
+  }
+  const url = datosMiPerfil().url;
+  return `
+    <section class="admin-card pa-mi-enlace">
+      <i class="fas fa-share-nodes pa-mi-enlace-ico" aria-hidden="true"></i>
+      <div class="pa-mi-enlace-txt">
+        <strong>Comparte tu perfil</strong>
+        <a href="${esc(url)}" target="_blank" rel="noopener">${esc(url.replace(/^https?:\/\//, ''))}</a>
+        <span>Mándalo a tus clientes o ponlo en tus redes: las citas que agenden desde ahí te llegan aquí.</span>
+      </div>
+      <div class="pa-mi-enlace-acciones">
+        <button type="button" class="btn btn-acento btn-sm" onclick="compartirMiPerfil(this)" aria-expanded="false">
+          <i class="fas fa-share-nodes"></i> Compartir mi perfil</button>
+        <button type="button" class="btn btn-outline btn-sm" onclick="copiarMiPerfil()">
+          <i class="fas fa-link"></i> Copiar enlace</button>
+      </div>
+    </section>`;
 }

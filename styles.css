@@ -9673,3 +9673,28 @@ a.panel-marca:hover .logo-img { opacity: .82; transition: var(--transition); }
   .pf-acciones .btn-wa,
   .pf-acciones .btn-compartir { flex: 1 1 0; padding-left: 1rem; padding-right: 1rem; }
 }
+
+/* «Comparte tu perfil» en Mi día del agente: el enlace a la vista y los dos
+   botones. En escritorio, una franja; en el celular, apilada. */
+.pa-mi-enlace { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+/* Con dos clases a propósito: Font Awesome declara `.fas{display:inline-block}`
+   DESPUÉS de styles.css y, a igual especificidad, ganaba y descentraba el ícono. */
+.pa-mi-enlace .pa-mi-enlace-ico {
+  width: 42px; height: 42px; flex-shrink: 0;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 50%;
+  background: var(--acento-suave); color: var(--acento);
+  font-size: 1.05rem;
+}
+.pa-mi-enlace-txt { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: .2rem; }
+.pa-mi-enlace-txt strong { font-size: .95rem; color: var(--t1); }
+.pa-mi-enlace-txt a { font-size: .82rem; color: var(--acento-dk); overflow-wrap: anywhere; }
+.pa-mi-enlace-txt span { font-size: .8rem; line-height: 1.45; color: var(--t2); }
+.pa-mi-enlace-acciones { display: flex; gap: .5rem; flex-wrap: wrap; }
+.pa-mi-enlace.sin-publicar .pa-mi-enlace-ico { background: var(--surface); color: var(--t3); }
+@media (max-width: 640px) {
+  .pa-mi-enlace { align-items: flex-start; gap: .8rem; }
+  .pa-mi-enlace .pa-mi-enlace-ico { width: 36px; height: 36px; font-size: .95rem; }
+  .pa-mi-enlace-acciones { width: 100%; }
+  .pa-mi-enlace-acciones .btn { flex: 1 1 0; justify-content: center; }
+}
