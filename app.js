@@ -566,6 +566,39 @@ const AGENTES_DEMO = [
   },
 ];
 
+/* El sitio público lee a los agentes COMO VISITANTE, haya o no una sesión
+   abierta en el navegador.
+
+   `v_agentes_publico` no filtra nada: el filtro lo pone el RLS, y con sesión
+   las policies se SUMAN. A un agente le añaden su propia fila y al Director
+   todo su equipo, ocultos y suspendidos incluidos. Leyendo con `sbClient`, el
+   Director ocultaba a alguien, revisaba el sitio en el mismo navegador y lo
+   seguía viendo: parecía que «Ocultar» no había funcionado.
+
+   Este cliente no guarda sesión, no la busca en la URL —en recuperar.html el
+   hash trae los tokens del enlace, y son de `sbClient`— y lleva su propia
+   `storageKey` para no cruzarse con el de la sesión. Los paneles siguen con
+   `sbClient`: ahí sí hace falta el equipo entero. */
+let SB_VISITANTE = null;
+function sbVisitante() {
+  if (!SB_VISITANTE) {
+    SB_VISITANTE = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false,
+              detectSessionInUrl: false, storageKey: 'vaxti-visitante' },
+    });
+  }
+  return SB_VISITANTE;
+}
+
+const enPanel = () => !!($('#pdMain') || $('#paMain'));
+
+/* La misma condición que la policy pública de `agentes` (db/05_rls.sql).
+   Las filas que no traen esos campos —las que lee el visitante y las del
+   demo— cuentan como publicadas: al visitante solo le llegan esas. */
+function estaPublicado(a) {
+  return !!a && a.activo !== false && !a.hidden && !a.suspended;
+}
+
 async function cargarAgentes() {
   if (!window.sbClient) { AGENTES = AGENTES_DEMO; return AGENTES; }
   try {
@@ -573,7 +606,7 @@ async function cargarAgentes() {
     // Apariencia. Quien no tiene puesto va después (`nullsFirst: false`) con el
     // criterio de siempre, así se puede fijar solo la cabecera de la lista y
     // dejar que el resto se acomode solo.
-    const { data, error } = await sbClient
+    const { data, error } = await (enPanel() ? sbClient : sbVisitante())
       .from('v_agentes_publico')
       .select('*')
       .order('orden_publico', { ascending: true, nullsFirst: false })
@@ -585,7 +618,25 @@ async function cargarAgentes() {
     console.warn('No se pudo leer de Supabase, usando datos demo:', e.message);
     AGENTES = AGENTES_DEMO;
   }
+  // Fuera del try: si esto falla no hay que cambiar a los agentes reales por
+  // los del demo; solo se queda sin saber el estado de cada uno.
+  if ($('#pdMain') && AGENTES !== AGENTES_DEMO) await sumarEstadoAgentes();
   return AGENTES;
+}
+
+/* Gestión de agentes necesita saber quién está oculto, suspendido o dado de
+   baja, y la vista no lo trae. Se pide a la tabla, que el RLS deja leer al
+   Director para todo su equipo. Si falla, las filas se quedan sin estado y
+   los botones de ocultar y suspender lo dicen en vez de adivinar. */
+async function sumarEstadoAgentes() {
+  try {
+    const { data, error } = await sbClient.from('agentes').select('id, activo, hidden, suspended');
+    if (error) throw error;
+    const estado = new Map((data || []).map((f) => [f.id, f]));
+    AGENTES.forEach((a) => { if (estado.has(a.id)) Object.assign(a, estado.get(a.id)); });
+  } catch (e) {
+    console.warn('No se pudo leer el estado de los agentes:', e.message);
+  }
 }
 
 /* Slides que el Director armó en el panel. Si no hay ninguno —o no hay base—
@@ -596,7 +647,9 @@ let HERO_SLIDES = null;
 async function cargarHero() {
   if (!window.sbClient) return null;
   try {
-    const { data, error } = await sbClient
+    // Como visitante, igual que los agentes: la portada enseña lo que ve un
+    // cliente aunque el Director tenga su sesión abierta.
+    const { data, error } = await sbVisitante()
       .from('v_hero_publico')
       .select('*')
       .order('orden', { ascending: true });
@@ -3066,13 +3119,25 @@ const SECCIONES_DIRECTOR = {
                     : '<span class="tabla-sub">sin reseñas todavía</span>'}
                 </td>
                 <td>
+                  ${a.suspended ? '<span class="pill pill-off">Suspendido</span>'
+                    : a.activo === false ? '<span class="pill pill-off">Inactivo</span>'
+                    : a.hidden ? '<span class="pill pill-warn">Oculto</span>' : ''}
                   ${a.disponible ? '<span class="pill pill-ok">Disponible</span>' : '<span class="pill pill-off">Ocupado</span>'}
                   ${a.verificado ? '' : '<span class="pill pill-warn">Sin verificar</span>'}
                 </td>
                 <td class="table-actions">
                   <a class="icon-btn" href="perfil.html?a=${esc(a.slug)}" title="Ver perfil público"><i class="fas fa-eye"></i></a>
-                  <button class="icon-btn" data-accion="ocultar" title="Ocultar del sitio"><i class="fas fa-eye-slash"></i></button>
-                  <button class="icon-btn" data-accion="suspender" title="Suspender"><i class="fas fa-ban"></i></button>
+                  ${(() => {
+                    // Interruptores: hundidos mientras el estado está puesto,
+                    // y el mismo botón lo quita.
+                    const t1 = a.hidden ? 'Oculto del sitio. Pulsa para volver a mostrarlo' : 'Ocultar del sitio';
+                    const t2 = a.suspended ? 'Suspendido. Pulsa para quitar la suspensión' : 'Suspender';
+                    return `
+                  <button class="icon-btn" data-accion="ocultar" title="${t1}" aria-label="${t1}"
+                          aria-pressed="${!!a.hidden}"><i class="fas fa-eye-slash"></i></button>
+                  <button class="icon-btn" data-accion="suspender" title="${t2}" aria-label="${t2}"
+                          aria-pressed="${!!a.suspended}"><i class="fas fa-ban"></i></button>`;
+                  })()}
                 </td>
               </tr>`).join('')}
           </tbody>
@@ -3520,26 +3585,56 @@ function activarGestionAgentes() {
       return;
     }
 
-    // Se alterna: el mismo botón oculta y vuelve a mostrar. Sin esto no habría
-    // forma de deshacer desde la interfaz.
-    const activando = accion === 'ocultar' ? !ag.hidden : !ag.suspended;
+    // Se alterna: el mismo botón oculta y vuelve a mostrar. Para eso hay que
+    // saber cómo está AHORA, y la vista no lo trae: lo pone
+    // `sumarEstadoAgentes()`. Antes se leía de la vista, salía siempre
+    // `undefined` y el botón solo sabía ocultar, así que un agente recién dado
+    // de alta —que entra oculto— no había forma de publicarlo.
+    const campo = accion === 'ocultar' ? 'hidden' : 'suspended';
+    if (typeof ag[campo] !== 'boolean') {
+      showToast(`No se pudo leer el estado de ${nombre}. Recarga la página e inténtalo de nuevo.`, 'error');
+      return;
+    }
+    const activando = !ag[campo];
     const parche = accion === 'ocultar'
       ? { hidden: activando }
       : { suspended: activando, suspended_from: activando ? hoyISO() : null };
 
     b.disabled = true;
     try {
-      const { error } = await sbClient.from('agentes').update(parche).eq('id', ag.id);
+      // Con `.select()` para comprobar que se guardó: un update que el RLS no
+      // deja hacer no da error, devuelve cero filas; y el trigger de campos
+      // protegidos deja el valor viejo sin avisar.
+      const { data, error } = await sbClient.from('agentes').update(parche)
+        .eq('id', ag.id).select('id, hidden, suspended');
       if (error) throw error;
+      if (!data || !data.length || data[0][campo] !== activando) {
+        throw new Error('la base no aceptó el cambio. Sal y vuelve a entrar al panel');
+      }
       await cargarAgentes();
       // Repinta por el mismo camino que la navegación, para no perder el
       // selector de orden ni el orden que el Director tenía elegido.
       repintarAgentes();
+
+      // Quitar un estado no basta si el otro sigue puesto: se dice. Los textos
+      // hablan de «su perfil» para no tener que adivinar el género de nadie.
+      const ahora = AGENTES.find((a) => a.id === ag.id) || {};
+      const sigueFuera = !activando && !estaPublicado(ahora);
+      const porque = ahora.suspended ? 'sigue suspendido'
+        : ahora.activo === false ? 'está dado de baja' : 'sigue oculto';
+      const fuera = `todavía no aparece en el sitio: su perfil ${porque}.`;
+      // Oculto no recibe citas nuevas por el sitio —su enlace dice «No
+      // encontramos ese agente»—, pero sigue entrando a su panel.
       showToast(accion === 'ocultar'
-        ? (activando ? `${nombre} ya no aparece en el sitio, pero sigue recibiendo citas.`
-                     : `${nombre} vuelve a aparecer en el sitio.`)
-        : (activando ? `${nombre} queda suspendido: fuera del sitio y sin agenda.`
-                     : `${nombre} vuelve a estar activo.`));
+        ? (activando
+          ? (ahora.suspended
+            ? `Listo: cuando se quite la suspensión, el perfil de ${nombre} seguirá oculto.`
+            : `${nombre} ya no aparece en el sitio. Sigue pudiendo entrar a su panel y atender sus citas.`)
+          : sigueFuera ? `Listo, pero ${nombre} ${fuera}`
+          : `${nombre} vuelve a aparecer en el sitio.`)
+        : (activando ? `Suspensión puesta: ${nombre} queda fuera del sitio y sin agenda.`
+          : sigueFuera ? `Se quitó la suspensión, pero ${nombre} ${fuera}`
+          : `Se quitó la suspensión: ${nombre} vuelve a aparecer en el sitio.`));
     } catch (e) {
       b.disabled = false;
       showToast('No se pudo guardar: ' + (e.message || 'error'));
@@ -8930,19 +9025,14 @@ function initCompartir() {
    perfil.html no lo encuentra y el enlace no llevaría a él: se le dice, en
    vez de dejarlo mandar un enlace que no sirve.
 
-   Se mira en SU FILA, con la misma condición que la policy pública
-   (`activo and not hidden and not suspended`), y NO buscándolo en `AGENTES`:
-   con la sesión abierta, `v_agentes_publico` le devuelve al agente su propia
-   fila aunque esté oculto —el RLS le deja leer lo suyo—, así que ahí se
-   encontraría siempre. Por lo mismo, si abre su enlace con la sesión
-   iniciada él sí se ve; un cliente, no. */
+   Se mira en SU FILA (`estaPublicado`), y NO buscándolo en `AGENTES`: en
+   los paneles `AGENTES` se lee con la sesión, y el RLS le devuelve al agente
+   su propia fila aunque esté oculto, así que ahí se encontraría siempre. */
 const AVISO_SIN_PUBLICAR = 'Tu perfil no está publicado ahora mismo, así que el enlace ' +
                            'no llevaría a ti. Pregúntale a tu director.';
 
 function miPerfilPublicado() {
-  // Las filas del demo no traen esos tres campos: cuentan como publicadas.
-  return !!YO_AGENTE && YO_AGENTE.activo !== false &&
-         !YO_AGENTE.hidden && !YO_AGENTE.suspended;
+  return estaPublicado(YO_AGENTE);
 }
 
 function datosMiPerfil() {

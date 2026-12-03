@@ -8603,6 +8603,8 @@ body { padding-top: var(--nav-h); }
   font-size: .8rem; text-decoration: none; transition: var(--transition);
 }
 .icon-btn:hover { border-color: var(--acento); color: var(--acento); }
+/* Interruptor puesto: en Gestión de agentes, oculto o suspendido. */
+.icon-btn[aria-pressed="true"] { background: var(--acento-suave); border-color: var(--acento); color: var(--acento-dk); }
 
 /* Barras simples: sin Chart.js, sin dependencias nuevas */
 .barras { display: flex; flex-direction: column; gap: .7rem; }
