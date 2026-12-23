@@ -11,26 +11,30 @@
 /* ===========================================================================
    1. Catálogos — espejo de los CHECK de db/. Si cambia uno, cambia el otro.
    =========================================================================== */
+/* `frase` es cómo se nombra el ramo en un mensaje al cliente («tu seguro de
+   auto vence el…»): `label` no sirve ahí, porque «tu póliza de empresarial» o
+   «de fianzas» no es español. Si a un ramo nuevo le falta, el recordatorio de
+   renovación la arma con el label. */
 const RAMOS = {
-  auto:           { label: 'Auto',            icono: 'fa-car',            color: '#fe6031' },
-  vida:           { label: 'Vida',            icono: 'fa-heart-pulse',    color: '#1f6f8b' },
-  gastos_medicos: { label: 'Gastos Médicos',  icono: 'fa-kit-medical',    color: '#2e9e7e' },
-  hogar:          { label: 'Hogar',           icono: 'fa-house-chimney',  color: '#7c5cbf' },
-  empresarial:    { label: 'Empresarial',     icono: 'fa-building',       color: '#00224f' },
-  educativo:      { label: 'Educativo',       icono: 'fa-graduation-cap', color: '#d9a520' },
-  fianzas:        { label: 'Fianzas',         icono: 'fa-file-signature', color: '#9c6644' },
+  auto:           { label: 'Auto',            icono: 'fa-car',            color: '#fe6031', frase: 'tu seguro de auto' },
+  vida:           { label: 'Vida',            icono: 'fa-heart-pulse',    color: '#1f6f8b', frase: 'tu seguro de vida' },
+  gastos_medicos: { label: 'Gastos Médicos',  icono: 'fa-kit-medical',    color: '#2e9e7e', frase: 'tu seguro de gastos médicos' },
+  hogar:          { label: 'Hogar',           icono: 'fa-house-chimney',  color: '#7c5cbf', frase: 'tu seguro de hogar' },
+  empresarial:    { label: 'Empresarial',     icono: 'fa-building',       color: '#00224f', frase: 'tu seguro empresarial' },
+  educativo:      { label: 'Educativo',       icono: 'fa-graduation-cap', color: '#d9a520', frase: 'tu seguro educativo' },
+  fianzas:        { label: 'Fianzas',         icono: 'fa-file-signature', color: '#9c6644', frase: 'tu fianza' },
   /* [VAXTI] Ahorro y retiro NO son seguros, y entran a propósito (1-sep-2026).
      El logo dice «Asesores Financieros» y el Director ya vende PPR, Trasciende
      y Dotales en su propia comunicación. Un directorio que solo ofrece siete
      ramos de seguro deja fuera la mitad de lo que su equipo coloca. Cierra la
      §18 de CLAUDE.md, que llevaba abierta desde el 28-jul-2026. */
-  ahorro:         { label: 'Ahorro e inversión', icono: 'fa-piggy-bank',   color: '#7a9e1f' },
-  retiro:         { label: 'Retiro (PPR)',     icono: 'fa-umbrella-beach', color: '#a34a86' },
+  ahorro:         { label: 'Ahorro e inversión', icono: 'fa-piggy-bank',   color: '#7a9e1f', frase: 'tu plan de ahorro' },
+  retiro:         { label: 'Retiro (PPR)',     icono: 'fa-umbrella-beach', color: '#a34a86', frase: 'tu plan de retiro' },
   /* [VAXTI] Mascotas entra el 2-sep-2026: el sitio propio del Director,
      asesoresvaxti.com, ya lo anuncia («protección integral para autos y
      mascotas») y nuestro catálogo no lo tenía. Mismo caso que ahorro y retiro:
      el sitio iba por detrás de lo que el equipo ya vende. */
-  mascotas:       { label: 'Mascotas',         icono: 'fa-paw',            color: '#00a3c4' },
+  mascotas:       { label: 'Mascotas',         icono: 'fa-paw',            color: '#00a3c4', frase: 'tu seguro de mascotas' },
 };
 
 const MODALIDADES = {
@@ -101,9 +105,22 @@ function fechaISO(d) {
 }
 const hoyISO = () => fechaISO(new Date());
 
+/* wa.me pide el número completo, con la lada del país y sin «+». En México
+   la gente escribe los 10 dígitos —el formulario de cita lo sugiere así,
+   «33 1234 5678»—, y sin el 52 delante WhatsApp toma los primeros dígitos
+   como lada de país: «33» es Francia y «32», Bélgica. El chat no abre, o
+   abre con el número de un desconocido en otro país. Lo mismo con lo que
+   llegue del Excel de la cartera. El «1» que llevaban los celulares
+   (+52 1 33…) ya no se marca: se quita. */
+const telWA = (tel) => {
+  const num = String(tel || '').replace(/\D/g, '');
+  if (num.length === 10) return '52' + num;
+  if (num.length === 13 && num.startsWith('521')) return '52' + num.slice(3);
+  return num;
+};
+
 const waLink = (tel, texto) => {
-  if (!tel) return null;
-  const num = String(tel).replace(/\D/g, '');
+  const num = telWA(tel);
   return num ? `https://wa.me/${num}${texto ? '?text=' + encodeURIComponent(texto) : ''}` : null;
 };
 
@@ -4480,6 +4497,121 @@ const money = (n) => '$' + Number(n || 0).toLocaleString('es-MX', { maximumFract
 const diasPara = (fecha) =>
   Math.round((new Date(fecha + 'T00:00:00') - new Date().setHours(0, 0, 0, 0)) / 86400000);
 
+/* ── Recordatorio de renovación por WhatsApp (23-dic-2026) ───────────────────
+   El botón «Recordar» abre el WhatsApp de quien lo pulsa con el mensaje ya
+   escrito y firmado por él: le llega al cliente desde su número y con su
+   nombre. Lo aprueba al pulsar enviar, y antes puede corregir lo que quiera.
+   No pasa por ninguna API ni cuesta nada.
+
+   En el panel del Director firma el Director y remite al agente, que es quien
+   lleva la relación con el cliente. Y solo en el del agente queda anotado en
+   `actividad` (ver `anotarRecordatorio`). */
+
+// «12 de enero». Por componentes, no con toISOString: ver hoyISO().
+const fechaLarga = (f) => {
+  const [y, m, d] = String(f).slice(0, 10).split('-').map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString('es-MX', { day: 'numeric', month: 'long' });
+};
+
+function mensajeRenovacion(p) {
+  const d = diasPara(p.fecha_vencimiento);
+  const fecha = fechaLarga(p.fecha_vencimiento);
+  const cuando = d < 0 ? `venció el ${fecha}`
+    : d === 0 ? 'vence hoy'
+    : d === 1 ? `vence mañana, ${fecha}`
+    : `vence el ${fecha}`;
+  const ramo = RAMOS[p.ramo] || {};
+  const que = ramo.frase || `tu seguro de ${String(ramo.label || p.ramo || '').toLowerCase()}`;
+  const poliza = p.numero_poliza ? ` (póliza ${p.numero_poliza})` : '';
+  const marca = [CONFIG.MARCA, CONFIG.SUBMARCA].filter(Boolean).join(' ');
+
+  const enAgente = !!$('#paMain');
+  const firma = (enAgente && YO_AGENTE && YO_AGENTE.nombre) || (MI_USUARIO && MI_USUARIO.nombre) || '';
+  const remite = !enAgente && p.agente_nombre && p.agente_id !== MI_USUARIO_ID;
+
+  const cierre = remite
+    ? `${p.agente_nombre}, quien lleva tu póliza, te puede ayudar con la renovación. ¿Te parece si te contacta?`
+    : d < 0 ? 'Me gustaría ayudarte con la renovación cuanto antes. ¿Cuándo te queda bien que lo veamos?'
+    : '¿Te parece si revisamos la renovación para que no te quedes sin cobertura?';
+
+  return `Hola ${p.cliente_nombre}, ${firma ? `soy ${firma}, ` : ''}de ${marca}. `
+    + `Te escribo porque ${que}${poliza} ${cuando}. ${cierre}`;
+}
+
+const textoUltimoContacto = (f) => {
+  if (!f) return 'Sin contacto registrado';
+  const d = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(f).setHours(0, 0, 0, 0)) / 86400000);
+  return 'Último contacto: ' + (d <= 0 ? 'hoy' : d === 1 ? 'ayer' : `hace ${d} días`);
+};
+
+/* La fecha del último contacto va con el cliente (`v_polizas_detalle` la saca
+   de `actividad` por cliente), por eso se marca con su id: al anotar un
+   recordatorio se actualizan todas sus filas a la vez. */
+const lineaUltimoContacto = (p) =>
+  `<span class="tabla-sub" data-ultimo-cliente="${esc(p.cliente_id)}">${textoUltimoContacto(p.ultimo_contacto)}</span>`;
+
+/* Va debajo del nombre del cliente y no en una columna al final: en el
+   celular las tablas del panel se deslizan de lado y la última columna queda
+   fuera de la pantalla. La primera siempre se ve. */
+function botonRecordar(p) {
+  const href = waLink(p.cliente_telefono, mensajeRenovacion(p));
+  const boton = href
+    ? `<a class="btn btn-wa btn-sm btn-recordar" target="_blank" rel="noopener"
+          href="${esc(href)}" data-recordar="${esc(p.id)}"
+          title="Abre WhatsApp con el recordatorio ya escrito. Lo revisas y lo envías tú."
+          aria-label="Recordarle a ${esc(p.cliente_nombre)} su renovación por WhatsApp">
+         <i class="fab fa-whatsapp"></i> Recordar</a>`
+    : '<span class="tabla-sub">Sin teléfono</span>';
+  return `<div class="recordar">${boton}${lineaUltimoContacto(p)}</div>`;
+}
+
+/* Solo en el panel del agente, y delegado en el documento: la tabla se
+   repinta al cambiar de pestaña o al importar, y así no hay que volver a
+   engancharla. El Director NO escribe en `actividad` —el RLS no lo deja, a
+   propósito: el registro de contacto es del agente que lo hizo—, así que en
+   su panel el botón solo abre WhatsApp.
+
+   Se anota al pulsar, no al enviar: WhatsApp no le avisa a la página si el
+   mensaje salió. Por eso el aviso dice que quedó anotado, para que el agente
+   sepa qué pasó. */
+const RECORDADOS = new Set();   // un doble toque no deja dos contactos
+
+async function anotarRecordatorio(ev) {
+  const a = ev.target.closest && ev.target.closest('a[data-recordar]');
+  if (!a || !$('#paMain')) return;
+  const p = CARTERA.polizas.find((x) => String(x.id) === a.dataset.recordar);
+  if (!p || RECORDADOS.has(p.id)) return;
+  if (!window.sbClient || !MI_USUARIO_ID) {
+    showToast('Se abrió WhatsApp, pero sin sesión no se pudo anotar en tu historial.', 'error');
+    return;
+  }
+  RECORDADOS.add(p.id);
+  const d = diasPara(p.fecha_vencimiento);
+  try {
+    const { error } = await sbClient.from('actividad').insert({
+      agente_id: MI_USUARIO_ID,
+      cliente_id: p.cliente_id,
+      poliza_id: p.id,
+      tipo: 'whatsapp',
+      resultado: 'pendiente',
+      descripcion: `Recordatorio de renovación por WhatsApp: ${(RAMOS[p.ramo] || {}).label || p.ramo}`
+        + `${p.numero_poliza ? `, póliza ${p.numero_poliza}` : ''}, `
+        + `${d < 0 ? 'venció' : 'vence'} el ${fechaCorta(p.fecha_vencimiento)}.`,
+    });
+    if (error) throw error;
+    const ahora = new Date().toISOString();
+    CARTERA.polizas.forEach((x) => { if (x.cliente_id === p.cliente_id) x.ultimo_contacto = ahora; });
+    $$(`[data-ultimo-cliente="${CSS.escape(String(p.cliente_id))}"]`)
+      .forEach((el) => { el.textContent = textoUltimoContacto(ahora); });
+    ACTIVIDAD.cargado = false;   // que «Actividad» lo enseñe al entrar
+    showToast(`Anotado en el historial de ${p.cliente_nombre}.`, 'success');
+  } catch (e) {
+    RECORDADOS.delete(p.id);
+    showToast('Se abrió WhatsApp, pero no se pudo anotar en tu historial: ' + (e.message || 'error'), 'error');
+  }
+}
+document.addEventListener('click', anotarRecordatorio);
+
 async function cargarCartera() {
   if (!window.sbClient) { CARTERA.error = 'Sin conexión a la base.'; CARTERA.cargado = true; return; }
   try {
@@ -4529,15 +4661,13 @@ function seccionCartera(conAgente) {
   const filaVence = (p) => {
     const d = diasPara(p.fecha_vencimiento);
     return `<tr>
-      <td><b>${esc(p.cliente_nombre)}</b>${conAgente ? `<br><span class="tabla-sub">${esc(p.agente_nombre || '')}</span>` : ''}</td>
+      <td><b>${esc(p.cliente_nombre)}</b>${conAgente ? `<br><span class="tabla-sub">${esc(p.agente_nombre || '')}</span>` : ''}
+        ${botonRecordar(p)}</td>
       <td>${esc((RAMOS[p.ramo] || {}).label || p.ramo)}</td>
       <td class="col-num">${money(p.prima_anual)}</td>
       <td>${fechaCorta(p.fecha_vencimiento)}</td>
       <td><span class="pill ${d <= 15 ? 'pill-err' : d <= 30 ? 'pill-warn' : 'pill-off'} pill-sm">
             ${d < 0 ? 'vencida' : d === 0 ? 'hoy' : `en ${d} d`}</span></td>
-      ${p.cliente_telefono ? `<td><a class="btn btn-ghost btn-sm" target="_blank" rel="noopener"
-          href="https://wa.me/${esc(String(p.cliente_telefono).replace(/\D/g, ''))}">
-          <i class="fab fa-whatsapp"></i></a></td>` : '<td></td>'}
     </tr>`;
   };
 
@@ -4592,7 +4722,7 @@ function seccionCartera(conAgente) {
     </section>
 
     <section class="admin-card oculto" data-panel="vencen">
-      ${tabla([colCliente, 'Ramo', 'Prima', 'Vence', 'Faltan', ''],
+      ${tabla([colCliente, 'Ramo', 'Prima', 'Vence', 'Faltan'],
               porVencer.map(filaVence),
               'Nada vence en los próximos 60 días.')}
     </section>
@@ -5259,9 +5389,11 @@ function abrirDetalleEquipo(usuarioId, tipo) {
         const d = diasPara(p.fecha_vencimiento);
         const e = ESTATUS_POLIZA[p.estatus] || { txt: p.estatus, clase: 'pill-off' };
         return `<tr>
-          <td><b>${esc(p.cliente_nombre)}</b>${p.cliente_telefono
+          <td><b>${esc(p.cliente_nombre)}</b>${waLink(p.cliente_telefono)
+              // En «Vencen», el chat abre con el recordatorio ya escrito,
+              // firmado por el Director y remitiendo al agente.
               ? `<br><a class="tabla-sub" target="_blank" rel="noopener"
-                   href="https://wa.me/${esc(String(p.cliente_telefono).replace(/\D/g, ''))}">
+                   href="${esc(waLink(p.cliente_telefono, tipo === 'vencen' ? mensajeRenovacion(p) : ''))}">
                    <i class="fab fa-whatsapp"></i> ${esc(p.cliente_telefono)}</a>` : ''}</td>
           <td>${esc((RAMOS[p.ramo] || {}).label || p.ramo)}</td>
           <td class="col-num">${esc(p.numero_poliza)}</td>
@@ -5269,7 +5401,8 @@ function abrirDetalleEquipo(usuarioId, tipo) {
           <td>${fechaCorta(p.fecha_vencimiento)}</td>
           <td>${tipo === 'vencen'
               ? `<span class="pill ${d < 0 ? 'pill-err' : d <= 15 ? 'pill-err' : 'pill-warn'} pill-sm">
-                   ${d < 0 ? `vencida hace ${-d} d` : d === 0 ? 'hoy' : `en ${d} d`}</span>`
+                   ${d < 0 ? `vencida hace ${-d} d` : d === 0 ? 'hoy' : `en ${d} d`}</span>
+                 <br>${lineaUltimoContacto(p)}`
               : `<span class="pill ${e.clase} pill-sm">${e.txt}</span>`}</td>
         </tr>`;
       }))
@@ -5370,8 +5503,8 @@ function seccionClientes() {
               <td class="col-num">${esc(c.telefono || '—')}</td>
               <td>${esc(c.email || '—')}</td>
               <td class="col-num">${esc(c.rfc || '—')}</td>
-              <td>${c.telefono ? `<a class="btn btn-ghost btn-sm" target="_blank" rel="noopener"
-                    href="https://wa.me/${esc(String(c.telefono).replace(/\D/g, ''))}">
+              <td>${waLink(c.telefono) ? `<a class="btn btn-ghost btn-sm" target="_blank" rel="noopener"
+                    href="${esc(waLink(c.telefono))}">
                     <i class="fab fa-whatsapp"></i></a>` : ''}</td>
             </tr>`).join('')}
           </tbody>

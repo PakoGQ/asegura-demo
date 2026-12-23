@@ -9113,6 +9113,12 @@ body.con-aviso-demo { padding-top: calc(var(--nav-h) + var(--alto-aviso, 30px));
 .col-num      { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tabla-motivo { color: var(--t2); font-size: .8rem; max-width: 30ch; }
 
+/* «Recordar» en «Por vencer», debajo del nombre del cliente. `.btn-wa`
+   declara font-size: 1rem DESPUÉS de `.btn-sm`, y con la misma especificidad
+   gana: sin esto el botón sale con letra de botón grande dentro de la tabla. */
+.recordar     { display: flex; flex-direction: column; align-items: flex-start; gap: .3rem; margin-top: .5rem; }
+.btn-recordar { font-size: .8rem; padding: .4rem .9rem; }
+
 /* ── Importador ── */
 .modal-ancho   { max-width: 780px; width: min(780px, calc(100vw - 2rem)); }
 .modal-texto   { color: var(--t2); font-size: .87rem; line-height: 1.6; margin: 0 0 1rem; }
