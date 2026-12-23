@@ -9153,11 +9153,12 @@ body.panel-page .vence-item { flex-direction: row; padding: .85rem 0; }
 .recibo-listo .cita-fecha,
 .recibo-listo .cita-cuerpo > strong,
 .recibo-listo .table-sub { opacity: .55; }
-/* Pie de Cobranza: las pólizas con cargo automático, que no salen en la
-   lista, y su «Quitar» por si se marcó una que no era. */
-.cobranza-auto { margin-top: 1rem; padding-top: .25rem; border-top: 1px solid var(--border); }
-.cobranza-auto ul { list-style: none; margin: .4rem 0 0; padding: 0; }
-.cobranza-auto li {
+/* Pies de Cobranza: lo que no sale en la lista y se puede regresar —los
+   recibos ya marcados como pagados y las pólizas con cargo automático—,
+   cada uno con su «Deshacer» o «Quitar». */
+.cobranza-pie { margin-top: 1rem; padding-top: .25rem; border-top: 1px solid var(--border); }
+.cobranza-pie ul { list-style: none; margin: .4rem 0 0; padding: 0; }
+.cobranza-pie li {
   display: flex; align-items: center; justify-content: space-between; gap: .25rem .75rem;
   flex-wrap: wrap; padding: .3rem 0; font-size: .84rem; color: var(--t2);
 }

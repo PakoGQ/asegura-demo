@@ -4843,6 +4843,22 @@ function recibosPorCobrar(diasAdelante) {
 const pendientesDeCobro = (diasAdelante) =>
   recibosPorCobrar(diasAdelante).filter((r) => estadoRecibo(r) === 'pendiente');
 
+// Los marcados como pagados en otra visita, para el pie de Cobranza. Sin esto
+// un «Ya pagó» por error no tenía vuelta después de recargar: el recibo
+// desaparecía y la póliza se podía quedar sin cobrar.
+function recibosYaPagados() {
+  const desde = diasDesde(-DIAS_GRACIA);
+  const hasta = diasDesde(DIAS_COBRANZA);
+  return CARTERA.polizas
+    .filter((p) => !p.cobro_automatico || AUTOMATICOS_AQUI.has(p.id))
+    .flatMap((p) => recibosDe(p, desde, hasta))
+    .filter((r) => {
+      const k = claveRecibo(r.poliza.id, r.fecha);
+      return CARTERA.pagados.has(k) && !PAGADOS_AQUI.has(k);
+    })
+    .sort((a, b) => a.fecha.localeCompare(b.fecha));
+}
+
 // Sin pólizas que se paguen en recibos, «Mi día» no enseña el bloque: a un
 // agente con todo anual, o todo con cargo automático, no le toca cobrar nada.
 const hayRecibos = () => CARTERA.polizas.some((p) => VIVA(p) && MESES_RECIBO[p.forma_pago]
@@ -4912,24 +4928,40 @@ function bloqueRecibosHoy() {
     : `<p class="admin-vacio">Ningún recibo por cobrar en los próximos ${DIAS_VENCEN_HOY} días.</p>`) + mas;
 }
 
-// La pestaña Cobranza de Cartera, en los dos paneles.
+// La pestaña Cobranza de Cartera, en los dos paneles. Debajo de la lista, lo
+// que no sale en ella y se puede regresar: los recibos ya marcados como
+// pagados y las pólizas con cargo automático.
 function cuerpoCobranza(conAgente) {
   const lista = recibosPorCobrar(DIAS_COBRANZA);
+  const pagados = recibosYaPagados();
   const automaticas = CARTERA.polizas.filter((p) =>
     p.cobro_automatico && !AUTOMATICOS_AQUI.has(p.id) && VIVA(p) && MESES_RECIBO[p.forma_pago]);
+  const quien = (p) => `${esc(p.cliente_nombre)} · ${conAgente && p.agente_nombre ? `${esc(p.agente_nombre)} · ` : ''}`
+    + `${esc((RAMOS[p.ramo] || {}).label || p.ramo)} · <span class="vence-poliza">póliza ${esc(p.numero_poliza)}</span>`;
   return `
     <p class="grafica-sub">Recibos de las pólizas que se pagan por mes, trimestre o semestre: los
       vencidos que nadie ha marcado como pagados (hasta ${DIAS_GRACIA} días) y los que vencen en los
       próximos ${DIAS_COBRANZA}. Las de pago anual no salen aquí: su recibo llega con la renovación.</p>
     ${lista.length ? `<ul class="lista-citas">${lista.map((r) => itemRecibo(r, conAgente)).join('')}</ul>`
                    : '<p class="admin-vacio">Ningún recibo por cobrar.</p>'}
-    ${automaticas.length ? `<div class="cobranza-auto">
+    ${pagados.length ? `<div class="cobranza-pie">
+      <p class="admin-nota"><i class="fas fa-check"></i>
+        ${pagados.length === 1
+          ? 'Este recibo ya está marcado como pagado; si fue por error'
+          : `Estos ${pagados.length} recibos ya están marcados como pagados; si alguno fue por error`},
+        «Deshacer» lo regresa a la lista:</p>
+      <ul>${pagados.map((r) => `<li>
+        <span>${fechaCorta(r.fecha)} · ${quien(r.poliza)}</span>
+        <button class="btn btn-ghost btn-sm" type="button" data-recibo-accion="despagar"
+                data-poliza="${esc(r.poliza.id)}" data-fecha="${esc(r.fecha)}">Deshacer</button>
+      </li>`).join('')}</ul>
+    </div>` : ''}
+    ${automaticas.length ? `<div class="cobranza-pie">
       <p class="admin-nota"><i class="fas fa-credit-card"></i>
         ${automaticas.length === 1 ? 'Esta póliza se cobra' : `Estas ${automaticas.length} pólizas se cobran`}
         con cargo automático y sus recibos no salen en la lista:</p>
       <ul>${automaticas.map((p) => `<li>
-        <span>${esc(p.cliente_nombre)} · ${conAgente && p.agente_nombre ? `${esc(p.agente_nombre)} · ` : ''}${esc((RAMOS[p.ramo] || {}).label || p.ramo)} ·
-          <span class="vence-poliza">póliza ${esc(p.numero_poliza)}</span></span>
+        <span>${quien(p)}</span>
         <button class="btn btn-ghost btn-sm" type="button" data-recibo-accion="manual"
                 data-poliza="${esc(p.id)}">Quitar</button>
       </li>`).join('')}</ul>
