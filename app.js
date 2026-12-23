@@ -3782,9 +3782,10 @@ async function initPanelAgente() {
     // …y traer lo que aún no se ha cargado. Cada sección se pide una sola vez;
     // al volver, ya está en memoria y solo se reenganchan los eventos.
     if (sec === 'cartera') entrarACartera(() => { main.innerHTML = seccionCartera(false); activarTabsCartera(); });
-    // «Mi día» enseña las pólizas por vencer: la cartera se pide desde aquí
-    // y no hasta entrar a «Mi cartera». Al llegar, solo se repinta ese bloque.
-    if (sec === 'inicio' && !CARTERA.cargado && window.sbClient) cargarCartera().then(repintarVencenHoy);
+    // «Mi día» enseña las pólizas por vencer y los recibos por cobrar: la
+    // cartera se pide desde aquí y no hasta entrar a «Mi cartera». Al llegar,
+    // solo se repintan esos bloques.
+    if (sec === 'inicio' && !CARTERA.cargado && window.sbClient) cargarCartera().then(repintarMiDia);
     if (sec === 'clientes'  && !CLIENTES.cargado)  cargarClientes().then(repintarClientes);
     if (sec === 'actividad' && !ACTIVIDAD.cargado) {
       cargarActividad().then(() => { main.innerHTML = seccionActividad(); activarActividad(); });
@@ -3856,6 +3857,13 @@ const SECCIONES_AGENTE = {
         <p class="grafica-sub">Lo vencido sin renovar y lo que vence en los próximos ${DIAS_VENCEN_HOY} días.
           «Recordar» te abre WhatsApp con el mensaje listo.</p>
         <div id="paVencenCuerpo">${bloqueVencenHoy()}</div>
+      </section>
+      <section class="admin-card${CARTERA.cargado && !CARTERA.error && hayRecibos() ? '' : ' oculto'}" id="paRecibos">
+        <h2>Recibos por cobrar</h2>
+        <p class="grafica-sub">De las pólizas que se pagan por mes, trimestre o semestre: los vencidos
+          sin marcar como pagados y los de los próximos ${DIAS_VENCEN_HOY} días. Si un recibo no se
+          paga a tiempo, la póliza deja de cubrir.</p>
+        <div id="paRecibosCuerpo">${bloqueRecibosHoy()}</div>
       </section>` : ''}
       <section class="admin-card">
         <h2>Lo último que dijeron de ti</h2>
@@ -4481,7 +4489,11 @@ function initPostular() {
    suyo y el Director lo de su equipo, sin que el cliente tenga que pedirlo.
    =========================================================================== */
 
-const CARTERA = { polizas: [], oportunidades: [], cargado: false, error: '' };
+// `pagados`: claves «póliza|fecha» de los recibos marcados como pagados
+// (db/15_recibos.sql). `recibosOk` dice si esa tabla existe: sin ella,
+// Cobranza enseña los recibos pero no deja marcarlos.
+const CARTERA = { polizas: [], oportunidades: [], cargado: false, error: '',
+                  pagados: new Set(), recibosOk: false };
 
 const OPORTUNIDAD_ETIQUETA = {
   cross_sell:           { txt: 'Venta cruzada',      clase: 'pill-ok'   },
@@ -4517,29 +4529,56 @@ const fechaLarga = (f) => {
   return new Date(y, m - 1, d).toLocaleDateString('es-MX', { day: 'numeric', month: 'long' });
 };
 
-function mensajeRenovacion(p) {
-  const d = diasPara(p.fecha_vencimiento);
-  const fecha = fechaLarga(p.fecha_vencimiento);
-  const cuando = d < 0 ? `venció el ${fecha}`
+// «venció el 3 de enero» · «vence hoy» · «vence mañana, 4 de enero» · «vence el 9 de enero»
+function cuandoVence(f) {
+  const d = diasPara(f);
+  const fecha = fechaLarga(f);
+  return d < 0 ? `venció el ${fecha}`
     : d === 0 ? 'vence hoy'
     : d === 1 ? `vence mañana, ${fecha}`
     : `vence el ${fecha}`;
-  const ramo = RAMOS[p.ramo] || {};
-  const que = ramo.frase || `tu seguro de ${String(ramo.label || p.ramo || '').toLowerCase()}`;
-  const poliza = p.numero_poliza ? ` (póliza ${p.numero_poliza})` : '';
-  const marca = [CONFIG.MARCA, CONFIG.SUBMARCA].filter(Boolean).join(' ');
+}
 
+/* Lo que comparten los mensajes al cliente —renovación y cobro—: quién firma,
+   cómo se nombra la póliza y si se le remite al agente. Remite en el panel
+   del Director, cuando la póliza es de otro: el que lleva al cliente es el
+   agente. */
+function partesMensaje(p) {
+  const ramo = RAMOS[p.ramo] || {};
   const enAgente = !!$('#paMain');
   const firma = (enAgente && YO_AGENTE && YO_AGENTE.nombre) || (MI_USUARIO && MI_USUARIO.nombre) || '';
-  const remite = !enAgente && p.agente_nombre && p.agente_id !== MI_USUARIO_ID;
+  const marca = [CONFIG.MARCA, CONFIG.SUBMARCA].filter(Boolean).join(' ');
+  return {
+    saludo: `Hola ${p.cliente_nombre}, ${firma ? `soy ${firma}, ` : ''}de ${marca}. `,
+    que: ramo.frase || `tu seguro de ${String(ramo.label || p.ramo || '').toLowerCase()}`,
+    poliza: p.numero_poliza ? ` (póliza ${p.numero_poliza})` : '',
+    remite: !enAgente && p.agente_nombre && p.agente_id !== MI_USUARIO_ID,
+  };
+}
 
+function mensajeRenovacion(p) {
+  const d = diasPara(p.fecha_vencimiento);
+  const { saludo, que, poliza, remite } = partesMensaje(p);
   const cierre = remite
     ? `${p.agente_nombre}, quien lleva tu póliza, te puede ayudar con la renovación. ¿Te parece si te contacta?`
     : d < 0 ? 'Me gustaría ayudarte con la renovación cuanto antes. ¿Cuándo te queda bien que lo veamos?'
     : '¿Te parece si revisamos la renovación para que no te quedes sin cobertura?';
+  return `${saludo}Te escribo porque ${que}${poliza} ${cuandoVence(p.fecha_vencimiento)}. ${cierre}`;
+}
 
-  return `Hola ${p.cliente_nombre}, ${firma ? `soy ${firma}, ` : ''}de ${marca}. `
-    + `Te escribo porque ${que}${poliza} ${cuando}. ${cierre}`;
+/* El de un recibo. Si ya venció no promete una fecha límite: el plazo para
+   pagarlo depende del producto (ver DIAS_GRACIA) y el agente no lo tiene a la
+   mano. Pregunta, porque el «pagado» de aquí es el que se marcó a mano y el
+   cliente pudo haber pagado sin que nadie lo anotara. */
+function mensajeCobro(r) {
+  const p = r.poliza;
+  const { saludo, que, poliza, remite } = partesMensaje(p);
+  const cierre = remite
+    ? `${p.agente_nombre}, quien lleva tu póliza, te puede ayudar con el pago. ¿Te parece si te contacta?`
+    : diasPara(r.fecha) < 0
+      ? '¿Me confirmas si ya quedó pagado? Si no, te ayudo con el pago para que tu póliza no se cancele.'
+      : 'Si ya lo pagaste, ignora este mensaje; si necesitas ayuda con el pago, aquí estoy.';
+  return `${saludo}Te escribo porque el recibo de ${que}${poliza} ${cuandoVence(r.fecha)}. ${cierre}`;
 }
 
 const textoUltimoContacto = (f) => {
@@ -4584,13 +4623,19 @@ async function anotarRecordatorio(ev) {
   const a = ev.target.closest && ev.target.closest('a[data-recordar]');
   if (!a || !$('#paMain')) return;
   const p = CARTERA.polizas.find((x) => String(x.id) === a.dataset.recordar);
-  if (!p || RECORDADOS.has(p.id)) return;
+  if (!p) return;
+  // El de un recibo lleva `data-recibo` con su fecha. Se cuenta aparte de la
+  // renovación de la misma póliza, y cada recibo aparte de los otros.
+  const recibo = a.dataset.recibo || '';
+  const clave = recibo ? claveRecibo(p.id, recibo) : p.id;
+  if (RECORDADOS.has(clave)) return;
   if (!window.sbClient || !MI_USUARIO_ID) {
     showToast('Se abrió WhatsApp, pero sin sesión no se pudo anotar en tu historial.', 'error');
     return;
   }
-  RECORDADOS.add(p.id);
-  const d = diasPara(p.fecha_vencimiento);
+  RECORDADOS.add(clave);
+  const fecha = recibo || p.fecha_vencimiento;
+  const d = diasPara(fecha);
   try {
     const { error } = await sbClient.from('actividad').insert({
       agente_id: MI_USUARIO_ID,
@@ -4598,9 +4643,10 @@ async function anotarRecordatorio(ev) {
       poliza_id: p.id,
       tipo: 'whatsapp',
       resultado: 'pendiente',
-      descripcion: `Recordatorio de renovación por WhatsApp: ${(RAMOS[p.ramo] || {}).label || p.ramo}`
+      descripcion: `Recordatorio de ${recibo ? 'pago' : 'renovación'} por WhatsApp: `
+        + `${(RAMOS[p.ramo] || {}).label || p.ramo}`
         + `${p.numero_poliza ? `, póliza ${p.numero_poliza}` : ''}, `
-        + `${d < 0 ? 'venció' : 'vence'} el ${fechaCorta(p.fecha_vencimiento)}.`,
+        + `${recibo ? 'recibo que ' : ''}${d < 0 ? 'venció' : 'vence'} el ${fechaCorta(fecha)}.`,
     });
     if (error) throw error;
     const ahora = new Date().toISOString();
@@ -4610,7 +4656,7 @@ async function anotarRecordatorio(ev) {
     ACTIVIDAD.cargado = false;   // que «Actividad» lo enseñe al entrar
     showToast(`Anotado en el historial de ${p.cliente_nombre}.`, 'success');
   } catch (e) {
-    RECORDADOS.delete(p.id);
+    RECORDADOS.delete(clave);
     showToast('Se abrió WhatsApp, pero no se pudo anotar en tu historial: ' + (e.message || 'error'), 'error');
   }
 }
@@ -4686,11 +4732,13 @@ function kpiPolizasMes() {
   return kpi('fa-file-contract', 'Pólizas del mes', n, pie);
 }
 
-function repintarVencenHoy() {
+// Cuando llega la cartera: las pólizas por vencer, el indicador y los recibos.
+function repintarMiDia() {
   const cuerpo = $('#paVencenCuerpo');
   if (cuerpo) cuerpo.innerHTML = bloqueVencenHoy();
   const k = $('#paKpiPolizas');
   if (k) k.innerHTML = kpiPolizasMes();
+  repintarRecibos();
 }
 
 /* Un botón dentro del contenido que lleva a otra sección del panel. Los de
@@ -4705,6 +4753,266 @@ function irASeccion(sec, pestana) {
   window.scrollTo(0, 0);
 }
 
+/* ── Recibos y cobranza (23-dic-2026) ────────────────────────────────────────
+   Una póliza que se paga por mes, trimestre o semestre tiene un recibo por
+   periodo, y si uno se queda sin pagar la póliza deja de cubrir. La base no
+   guarda los recibos: se calculan aquí con `forma_pago`, contando hacia atrás
+   desde `fecha_vencimiento`. Así salen bien aunque `fecha_inicio` sea la de la
+   primera contratación y no la de esta vigencia. La anual no tiene más recibo
+   que la renovación, que ya está en «Por vencer».
+
+   Lo único que se guarda es qué recibo ya se pagó (`recibos_pagados`,
+   db/15_recibos.sql). Lo marca a mano el agente o el Director mientras no
+   haya un reporte de la aseguradora. Las pólizas con cargo automático no
+   salen: se cobran solas, y marcarlas es un clic por póliza, no uno al mes.
+
+   Un recibo vencido sigue a la vista DIAS_GRACIA días. Si el contrato no fija
+   otro plazo, la ley da 30 días naturales para pagarlo (art. 40 de la Ley
+   sobre el Contrato de Seguro); pasado el plazo sin pago, la póliza deja de
+   cubrir y ya no hay recibo que cobrar. El plazo lo fija cada producto y
+   puede ser menor: por eso el mensaje al cliente no promete fecha. */
+const MESES_RECIBO = { mensual: 1, trimestral: 3, semestral: 6 };
+const DIAS_GRACIA = 30;
+const DIAS_COBRANZA = 30;    // hacia adelante, en la pestaña Cobranza
+// Lo marcado en esta visita sigue a la vista, con «Deshacer», hasta recargar.
+const PAGADOS_AQUI = new Set();
+const AUTOMATICOS_AQUI = new Set();
+
+const claveRecibo = (polizaId, fecha) => `${polizaId}|${fecha}`;
+
+// Fecha local + n meses, con el día recortado al último del mes: un mes antes
+// del 31 de marzo es el 28 (o 29) de febrero, no el 3 de marzo.
+function sumarMeses(iso, n) {
+  const [y, m, d] = String(iso).slice(0, 10).split('-').map(Number);
+  const ultimo = new Date(y, m - 1 + n + 1, 0).getDate();
+  return fechaISO(new Date(y, m - 1 + n, Math.min(d, ultimo)));
+}
+
+/* Los recibos de una póliza con fecha entre `desde` y `hasta` (ISO), del más
+   nuevo al más viejo. El que cae en la fecha de inicio es el primero de la
+   vigencia y cuenta; el que cae en la de vencimiento no: ese es el de la
+   renovación. Cada uno se calcula desde el vencimiento y no del anterior,
+   para que un día 31 recortado en febrero no se quede en 28 el resto del año. */
+function recibosDe(p, desde, hasta) {
+  const meses = MESES_RECIBO[p.forma_pago];
+  if (!meses || !VIVA(p) || !p.fecha_vencimiento) return [];
+  const venc = p.fecha_vencimiento;
+  const inicio = String(p.fecha_inicio || '').slice(0, 10);
+  // Recibos por vigencia: los de un año, salvo que empezara hace menos de un
+  // año. Sin esto, el primero de una vigencia de 6 meses salía «7 de 12».
+  // Una `fecha_inicio` de hace años es la de la primera contratación: ahí
+  // la vigencia es de un año y el número da la vuelta cada `de`.
+  let de = 12 / meses;
+  if (inicio && inicio > sumarMeses(venc, -12)) {
+    let n = 0;
+    while (n < de && sumarMeses(venc, -(n + 1) * meses) >= inicio) n++;
+    de = n || 1;
+  }
+  const lista = [];
+  // Tope de vueltas por si una fecha viene rota: una póliza mensual a 20 años
+  // da 240, muy lejos de 1,200.
+  for (let k = 1; k <= 1200; k++) {
+    const fecha = sumarMeses(venc, -k * meses);
+    if (fecha < desde || (inicio && fecha < inicio)) break;
+    if (fecha <= hasta) lista.push({ poliza: p, fecha, numero: de - ((k - 1) % de), de });
+  }
+  return lista;
+}
+
+function estadoRecibo(r) {
+  if (PAGADOS_AQUI.has(claveRecibo(r.poliza.id, r.fecha))) return 'pagado';
+  if (AUTOMATICOS_AQUI.has(r.poliza.id)) return 'automatico';
+  return 'pendiente';
+}
+
+/* Los vencidos de hasta DIAS_GRACIA días que nadie ha marcado como pagados y
+   los que vencen en los próximos `diasAdelante`, del más viejo al más nuevo.
+   Lo marcado en esta visita sigue en la lista, con su «Deshacer». */
+function recibosPorCobrar(diasAdelante) {
+  const desde = diasDesde(-DIAS_GRACIA);
+  const hasta = diasDesde(diasAdelante);
+  return CARTERA.polizas
+    .filter((p) => !p.cobro_automatico || AUTOMATICOS_AQUI.has(p.id))
+    .flatMap((p) => recibosDe(p, desde, hasta))
+    .filter((r) => {
+      const k = claveRecibo(r.poliza.id, r.fecha);
+      return !CARTERA.pagados.has(k) || PAGADOS_AQUI.has(k);
+    })
+    .sort((a, b) => a.fecha.localeCompare(b.fecha));
+}
+const pendientesDeCobro = (diasAdelante) =>
+  recibosPorCobrar(diasAdelante).filter((r) => estadoRecibo(r) === 'pendiente');
+
+// Sin pólizas que se paguen en recibos, «Mi día» no enseña el bloque: a un
+// agente con todo anual, o todo con cargo automático, no le toca cobrar nada.
+const hayRecibos = () => CARTERA.polizas.some((p) => VIVA(p) && MESES_RECIBO[p.forma_pago]
+  && (!p.cobro_automatico || AUTOMATICOS_AQUI.has(p.id)));
+
+/* Debajo del nombre, como el «Recordar» de las renovaciones, y con la misma
+   etiqueta: con «Recordar pago», en el celular ya no cabía «Ya pagó» al lado
+   y los tres botones quedaban uno debajo de otro. «Ya pagó» y «Tiene cargo
+   automático» solo salen si existe la tabla de recibos (CARTERA.recibosOk). */
+function accionesRecibo(r) {
+  const p = r.poliza;
+  const datos = `data-poliza="${esc(p.id)}" data-fecha="${esc(r.fecha)}"`;
+  const estado = estadoRecibo(r);
+  let controles;
+  if (estado === 'pagado') {
+    controles = `<span class="pill pill-ok pill-sm"><i class="fas fa-check"></i> Pagado</span>
+      <button class="btn btn-ghost btn-sm" type="button" data-recibo-accion="despagar" ${datos}>Deshacer</button>`;
+  } else if (estado === 'automatico') {
+    controles = `<span class="pill pill-off pill-sm"><i class="fas fa-credit-card"></i> Cargo automático</span>
+      <button class="btn btn-ghost btn-sm" type="button" data-recibo-accion="manual" ${datos}>Deshacer</button>`;
+  } else {
+    const href = waLink(p.cliente_telefono, mensajeCobro(r));
+    controles = (href
+      ? `<a class="btn btn-wa btn-sm btn-recordar" target="_blank" rel="noopener"
+            href="${esc(href)}" data-recordar="${esc(p.id)}" data-recibo="${esc(r.fecha)}"
+            title="Abre WhatsApp con el recordatorio de pago ya escrito. Lo revisas y lo envías tú."
+            aria-label="Recordarle a ${esc(p.cliente_nombre)} el pago de su recibo por WhatsApp">
+           <i class="fab fa-whatsapp"></i> Recordar</a>`
+      : '<span class="tabla-sub">Sin teléfono</span>')
+      + (CARTERA.recibosOk ? `
+        <button class="btn btn-outline btn-sm" type="button" data-recibo-accion="pagado" ${datos}>
+          <i class="fas fa-check"></i> Ya pagó</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-recibo-accion="automatico" ${datos}
+          title="Se cobra sola con cargo a tarjeta o cuenta: sus recibos ya no saldrán aquí.">
+          <i class="fas fa-credit-card"></i> Tiene cargo automático</button>` : '');
+  }
+  return `<div class="recordar">${controles}${lineaUltimoContacto(p)}</div>`;
+}
+
+function itemRecibo(r, conAgente) {
+  const p = r.poliza;
+  const d = diasPara(r.fecha);
+  const pendiente = estadoRecibo(r) === 'pendiente';
+  return `<li class="cita-item vence-item${pendiente ? '' : ' recibo-listo'}">
+    <div class="cita-fecha${d < 0 && pendiente ? ' vencida' : ''}">
+      <span class="cita-dia">${fechaCorta(r.fecha)}</span>
+      <span class="cita-hora">${d < 0 ? 'vencido' : d === 0 ? 'hoy' : d === 1 ? 'mañana' : `en ${d} d`}</span>
+    </div>
+    <div class="cita-cuerpo">
+      <strong>${esc(p.cliente_nombre)}</strong>
+      <span class="table-sub">${conAgente && p.agente_nombre ? `${esc(p.agente_nombre)} · ` : ''}${esc((RAMOS[p.ramo] || {}).label || p.ramo)} ·
+        <span class="vence-poliza">póliza ${esc(p.numero_poliza)}</span> · ${esc(p.forma_pago)}, recibo ${r.numero} de ${r.de}</span>
+      ${accionesRecibo(r)}
+    </div>
+  </li>`;
+}
+
+// «Mi día»: lo vencido sin marcar y lo de los próximos 7 días.
+function bloqueRecibosHoy() {
+  if (!CARTERA.cargado || CARTERA.error) return '';   // ya lo avisa el bloque de pólizas
+  const lista = recibosPorCobrar(DIAS_VENCEN_HOY);
+  const total = pendientesDeCobro(DIAS_COBRANZA).length;
+  const mas = total ? `<button class="btn btn-ghost btn-sm vencen-mas" type="button"
+      onclick="irASeccion('cartera', 'cobranza')">Ver toda la cobranza (${total})</button>` : '';
+  return (lista.length
+    ? `<ul class="lista-citas">${lista.map((r) => itemRecibo(r, false)).join('')}</ul>`
+    : `<p class="admin-vacio">Ningún recibo por cobrar en los próximos ${DIAS_VENCEN_HOY} días.</p>`) + mas;
+}
+
+// La pestaña Cobranza de Cartera, en los dos paneles.
+function cuerpoCobranza(conAgente) {
+  const lista = recibosPorCobrar(DIAS_COBRANZA);
+  const automaticas = CARTERA.polizas.filter((p) =>
+    p.cobro_automatico && !AUTOMATICOS_AQUI.has(p.id) && VIVA(p) && MESES_RECIBO[p.forma_pago]);
+  return `
+    <p class="grafica-sub">Recibos de las pólizas que se pagan por mes, trimestre o semestre: los
+      vencidos que nadie ha marcado como pagados (hasta ${DIAS_GRACIA} días) y los que vencen en los
+      próximos ${DIAS_COBRANZA}. Las de pago anual no salen aquí: su recibo llega con la renovación.</p>
+    ${lista.length ? `<ul class="lista-citas">${lista.map((r) => itemRecibo(r, conAgente)).join('')}</ul>`
+                   : '<p class="admin-vacio">Ningún recibo por cobrar.</p>'}
+    ${automaticas.length ? `<div class="cobranza-auto">
+      <p class="admin-nota"><i class="fas fa-credit-card"></i>
+        ${automaticas.length === 1 ? 'Esta póliza se cobra' : `Estas ${automaticas.length} pólizas se cobran`}
+        con cargo automático y sus recibos no salen en la lista:</p>
+      <ul>${automaticas.map((p) => `<li>
+        <span>${esc(p.cliente_nombre)} · ${conAgente && p.agente_nombre ? `${esc(p.agente_nombre)} · ` : ''}${esc((RAMOS[p.ramo] || {}).label || p.ramo)} ·
+          <span class="vence-poliza">póliza ${esc(p.numero_poliza)}</span></span>
+        <button class="btn btn-ghost btn-sm" type="button" data-recibo-accion="manual"
+                data-poliza="${esc(p.id)}">Quitar</button>
+      </li>`).join('')}</ul>
+    </div>` : ''}`;
+}
+
+/* Repinta lo de recibos que esté a la vista: el bloque de «Mi día» y la
+   pestaña Cobranza con su conteo. Se llama al llegar la cartera y después de
+   cada marca. */
+function repintarRecibos() {
+  const s = $('#paRecibos');
+  if (s) s.classList.toggle('oculto', !(CARTERA.cargado && !CARTERA.error && hayRecibos()));
+  const cuerpo = $('#paRecibosCuerpo');
+  if (cuerpo) cuerpo.innerHTML = bloqueRecibosHoy();
+  const panel = $('[data-panel="cobranza"]');
+  if (panel) panel.innerHTML = cuerpoCobranza(!!$('#pdMain'));
+  const tab = $('.tab-btn[data-tab="cobranza"]');
+  if (tab) tab.textContent = `Cobranza (${pendientesDeCobro(DIAS_COBRANZA).length})`;
+}
+
+/* «Ya pagó», «Tiene cargo automático» y sus «Deshacer». Delegado en el
+   documento, como «Recordar», porque las listas se repintan. */
+async function accionRecibo(ev) {
+  const b = ev.target.closest && ev.target.closest('[data-recibo-accion]');
+  if (!b || b.disabled) return;
+  const p = CARTERA.polizas.find((x) => String(x.id) === b.dataset.poliza);
+  if (!p) return;
+  if (!window.sbClient) { showToast('Sin conexión a la base no se puede guardar.', 'error'); return; }
+  const accion = b.dataset.reciboAccion;
+  const fecha = b.dataset.fecha || '';
+  const clave = claveRecibo(p.id, fecha);
+  b.disabled = true;
+  try {
+    if (accion === 'pagado') {
+      const { error } = await sbClient.from('recibos_pagados')
+        .insert({ poliza_id: p.id, fecha_recibo: fecha });
+      // 23505: ya estaba marcado (desde otra pestaña, o lo marcó el Director).
+      if (error && error.code !== '23505') throw error;
+      CARTERA.pagados.add(clave);
+      PAGADOS_AQUI.add(clave);
+    } else if (accion === 'despagar') {
+      const { error } = await sbClient.from('recibos_pagados').delete()
+        .eq('poliza_id', p.id).eq('fecha_recibo', fecha);
+      if (error) throw error;
+      CARTERA.pagados.delete(clave);
+      PAGADOS_AQUI.delete(clave);
+    } else {
+      const valor = accion === 'automatico';
+      // Con `.select()` para saber si cambió de verdad: un update que el RLS
+      // no deja pasar no da error, solo no toca ninguna fila.
+      const { data, error } = await sbClient.from('polizas')
+        .update({ cobro_automatico: valor }).eq('id', p.id).select('id');
+      if (error) throw error;
+      if (!data || !data.length) throw new Error('no tienes permiso para cambiar esta póliza');
+      p.cobro_automatico = valor;
+      if (valor) AUTOMATICOS_AQUI.add(p.id); else AUTOMATICOS_AQUI.delete(p.id);
+    }
+    repintarRecibos();
+  } catch (e) {
+    b.disabled = false;
+    showToast('No se pudo guardar: ' + (e.message || 'error'), 'error');
+  }
+}
+document.addEventListener('click', accionRecibo);
+
+/* Los recibos marcados como pagados de la ventana que se enseña. Nunca lanza:
+   si la tabla todavía no existe (falta correr db/15_recibos.sql), la cartera
+   carga igual y Cobranza enseña los recibos sin dejar marcarlos. */
+async function leerRecibosPagados() {
+  try {
+    const { data, error } = await sbClient.from('recibos_pagados')
+      .select('poliza_id, fecha_recibo').gte('fecha_recibo', diasDesde(-DIAS_GRACIA));
+    if (error) throw error;
+    CARTERA.pagados = new Set((data || []).map((r) =>
+      claveRecibo(r.poliza_id, String(r.fecha_recibo).slice(0, 10))));
+    CARTERA.recibosOk = true;
+  } catch (e) {
+    CARTERA.pagados = new Set();
+    CARTERA.recibosOk = false;
+    console.warn('Recibos pagados (¿falta db/15_recibos.sql?):', e.message || e);
+  }
+}
+
 async function cargarCartera() {
   if (!window.sbClient) { CARTERA.error = 'Sin conexión a la base.'; CARTERA.cargado = true; return; }
   try {
@@ -4713,6 +5021,7 @@ async function cargarCartera() {
       // Abiertas = las que todavía hay que trabajar. Los valores del CHECK son
       // nueva / en_proceso / ganada / descartada; no existe 'abierta'.
       sbClient.from('v_oportunidades_detalle').select('*').in('estatus', ['nueva', 'en_proceso']),
+      leerRecibosPagados(),   // no lanza: sin su tabla, la cartera carga igual
     ]);
     if (pol.error) throw pol.error;
     if (opo.error) throw opo.error;
@@ -4805,6 +5114,7 @@ function seccionCartera(conAgente) {
     <div class="tabs-bar">
       <button class="tab-btn activo" data-tab="polizas">Pólizas (${pol.length})</button>
       <button class="tab-btn" data-tab="vencen">Por vencer (${porVencer.length})</button>
+      <button class="tab-btn" data-tab="cobranza">Cobranza (${pendientesDeCobro(DIAS_COBRANZA).length})</button>
       <button class="tab-btn" data-tab="oport">Oportunidades (${CARTERA.oportunidades.length})</button>
     </div>
 
@@ -4819,6 +5129,8 @@ function seccionCartera(conAgente) {
               porVencer.map(filaVence),
               'Nada vence en los próximos 60 días.')}
     </section>
+
+    <section class="admin-card oculto" data-panel="cobranza">${cuerpoCobranza(conAgente)}</section>
 
     <section class="admin-card oculto" data-panel="oport">
       ${tabla([colCliente, 'Tipo', 'Ramo sugerido', 'Por qué', 'Valor est.'],
