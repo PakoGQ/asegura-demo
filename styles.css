@@ -58,6 +58,7 @@
   /* ---- Estado: escala aparte de la marca, a propósito ---- */
   --green:     #0f7a58;
   --red:       #b42318;
+  --red-suave: #fdeceb;   /* fondo de lo vencido; --red encima da 5.7:1 */
   --blue:      #1558c0;
   /* Fondo de avisos informativos (no de error). Mismo azul de marca, muy
      rebajado, para que informe sin gritar. */
@@ -8626,7 +8627,7 @@ body { padding-top: var(--nav-h); }
 .cita-msg { display: block; font-size: .78rem; color: var(--t2); font-style: italic; margin-top: .25rem; }
 .cita-lado { display: flex; flex-direction: column; align-items: flex-end; gap: .4rem; }
 .pill-warn { background: #fef3e2; color: #b45309; }
-.pill-err { background: #fdeceb; color: var(--red); }
+.pill-err { background: var(--red-suave); color: var(--red); }
 
 /* Tabs */
 .tabs-bar { display: flex; gap: .35rem; border-bottom: 1px solid var(--border); margin-bottom: 1rem; overflow-x: auto; }
@@ -9118,6 +9119,30 @@ body.con-aviso-demo { padding-top: calc(var(--nav-h) + var(--alto-aviso, 30px));
    gana: sin esto el botón sale con letra de botón grande dentro de la tabla. */
 .recordar     { display: flex; flex-direction: column; align-items: flex-start; gap: .3rem; margin-top: .5rem; }
 .btn-recordar { font-size: .8rem; padding: .4rem .9rem; }
+
+/* «Pólizas por vencer» en «Mi día». Reusa la lista de las citas: la fecha
+   a la izquierda y, donde la cita lleva la hora, cuánto falta. Una lista y
+   no una tabla, porque en el celular una tabla se desliza de lado y
+   «Recordar» quedaría fuera de la vista. */
+.cita-fecha.vencida { background: var(--red-suave); }
+.cita-fecha.vencida .cita-dia,
+.cita-fecha.vencida .cita-hora { color: var(--red); }
+/* Más compacta que una cita: la fecha como ficha, sin estirarse a todo el
+   alto, y el botón con «Último contacto» en una sola línea mientras quepa. */
+.vence-item .cita-fecha { align-self: flex-start; }
+.vence-item .recordar { flex-direction: row; align-items: center; flex-wrap: wrap; gap: .3rem .75rem; }
+/* En el celular, las citas se apilan (regla del bloque móvil de los
+   paneles); estas no. En columna, el `flex: 0 0 62px` de la fecha pasa a
+   medir su ALTO: salía una ficha de 62px de alto con el texto arriba.
+   Tampoco llevan el relleno lateral de tarjeta, que le quitaba ancho al
+   texto. */
+body.panel-page .vence-item { flex-direction: row; padding: .85rem 0; }
+/* «GNP-GM-3001» se partía en el guion en el celular. */
+.vence-poliza { white-space: nowrap; }
+.vencen-mas { margin-top: .6rem; }
+/* «Pólizas del mes» se repinta sola cuando llega la cartera, y para eso va
+   envuelta; la envoltura no debe contar como celda del grid de indicadores. */
+.kpi-slot { display: contents; }
 
 /* ── Importador ── */
 .modal-ancho   { max-width: 780px; width: min(780px, calc(100vw - 2rem)); }

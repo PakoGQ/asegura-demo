@@ -3782,6 +3782,9 @@ async function initPanelAgente() {
     // …y traer lo que aún no se ha cargado. Cada sección se pide una sola vez;
     // al volver, ya está en memoria y solo se reenganchan los eventos.
     if (sec === 'cartera') entrarACartera(() => { main.innerHTML = seccionCartera(false); activarTabsCartera(); });
+    // «Mi día» enseña las pólizas por vencer: la cartera se pide desde aquí
+    // y no hasta entrar a «Mi cartera». Al llegar, solo se repinta ese bloque.
+    if (sec === 'inicio' && !CARTERA.cargado && window.sbClient) cargarCartera().then(repintarVencenHoy);
     if (sec === 'clientes'  && !CLIENTES.cargado)  cargarClientes().then(repintarClientes);
     if (sec === 'actividad' && !ACTIVIDAD.cargado) {
       cargarActividad().then(() => { main.innerHTML = seccionActividad(); activarActividad(); });
@@ -3831,10 +3834,6 @@ const SECCIONES_AGENTE = {
       : (RESENAS_DEMO[YO_AGENTE.slug] || []).map((r) => ({ ...r, aprobada: true }));
     const resenas = todas.filter((r) => r.aprobada);
     const porAprobar = todas.filter((r) => !r.aprobada && !r.rechazada).length;
-    const mes = new Date().toISOString().slice(0, 7);
-    const polizasMes = CARTERA.cargado
-      ? CARTERA.polizas.filter((p) => String(p.fecha_inicio || '').slice(0, 7) === mes).length
-      : null;
     return `
       <h1 class="admin-page-title">Hola, ${esc(YO_AGENTE.nombre.split(' ')[0])}</h1>
       <p class="admin-page-sub">Esto es lo que tienes por delante</p>
@@ -3845,14 +3844,19 @@ const SECCIONES_AGENTE = {
         ${kpi('fa-star', 'Tu calificación', Number(YO_AGENTE.calificacion).toFixed(1), `${resenas.length} reseñas`)}
         ${kpi('fa-comment-dots', 'Reseñas publicadas', resenas.length, 'visibles en tu perfil')}
         ${kpi('fa-clock', 'Reseñas por aprobar', porAprobar, 'las revisa tu director', porAprobar ? 'alerta' : '')}
-        ${kpi('fa-file-contract', 'Pólizas del mes', polizasMes === null ? '—' : polizasMes,
-              polizasMes === null ? 'abre Mi cartera para calcularlo' : 'con fecha de inicio este mes')}
+        <div class="kpi-slot" id="paKpiPolizas">${kpiPolizasMes()}</div>
       </div>
       <section class="admin-card">
         <h2>Tus próximas citas</h2>
         ${prox.length ? `<ul class="lista-citas">${prox.map(filaCitaAgente).join('')}</ul>`
                       : '<p class="admin-vacio">Sin citas próximas. Buen momento para prospectar.</p>'}
       </section>
+      ${window.sbClient ? `<section class="admin-card" id="paVencen">
+        <h2>Pólizas por vencer</h2>
+        <p class="grafica-sub">Lo vencido sin renovar y lo que vence en los próximos ${DIAS_VENCEN_HOY} días.
+          «Recordar» te abre WhatsApp con el mensaje listo.</p>
+        <div id="paVencenCuerpo">${bloqueVencenHoy()}</div>
+      </section>` : ''}
       <section class="admin-card">
         <h2>Lo último que dijeron de ti</h2>
         ${resenas.length ? `<ul class="pf-resenas">${resenas.slice(0, 3).map((r) => `
@@ -4611,6 +4615,95 @@ async function anotarRecordatorio(ev) {
   }
 }
 document.addEventListener('click', anotarRecordatorio);
+
+/* ── Pólizas por vencer en «Mi día» (23-dic-2026) ────────────────────────────
+   El resumen de la mañana del agente: lo vencido sin renovar y lo que vence
+   en los próximos 7 días, cada póliza con su «Recordar». La lista completa
+   (60 días) sigue en Cartera → «Por vencer»; aquí solo lo urgente, para que
+   se lea de un vistazo.
+
+   Lo vencido va sin límite hacia atrás, como en el desglose del Director:
+   una póliza vencida y sin renovar sigue siendo trabajo pendiente.
+
+   «Mi día» es lo primero que se abre y la cartera se pedía hasta entrar a
+   «Mi cartera». Ahora la pide «Mi día» (ver `ir` en initPanelAgente) y,
+   cuando llega, solo se repintan este bloque y el indicador «Pólizas del
+   mes», para no mover lo demás de la pantalla. */
+const DIAS_VENCEN_HOY = 7;
+
+function itemVence(p) {
+  const d = diasPara(p.fecha_vencimiento);
+  return `<li class="cita-item vence-item">
+    <div class="cita-fecha${d < 0 ? ' vencida' : ''}">
+      <span class="cita-dia">${fechaCorta(p.fecha_vencimiento)}</span>
+      <span class="cita-hora">${d < 0 ? 'vencida' : d === 0 ? 'hoy' : d === 1 ? 'mañana' : `en ${d} d`}</span>
+    </div>
+    <div class="cita-cuerpo">
+      <strong>${esc(p.cliente_nombre)}</strong>
+      <span class="table-sub">${esc((RAMOS[p.ramo] || {}).label || p.ramo)} ·
+        <span class="vence-poliza">póliza ${esc(p.numero_poliza)}</span> · ${money(p.prima_anual)}</span>
+      ${botonRecordar(p)}
+    </div>
+  </li>`;
+}
+
+function bloqueVencenHoy() {
+  if (!CARTERA.cargado) return '<p class="admin-vacio"><i class="fas fa-spinner fa-spin"></i> Revisando tu cartera…</p>';
+  if (CARTERA.error) return `<p class="admin-vacio">No se pudo leer tu cartera: ${esc(CARTERA.error)}</p>`;
+  if (!CARTERA.polizas.length) {
+    return `<p class="admin-vacio">Todavía no hay pólizas en tu cartera. Cuando la subas con
+        «Importar de Excel», aquí verás cada mañana las que están por vencer.</p>
+      <button class="btn btn-ghost btn-sm vencen-mas" type="button" onclick="irASeccion('cartera')">
+        <i class="fas fa-folder-open"></i> Ir a Mi cartera</button>`;
+  }
+  // VIVA (sección 21) es el mismo filtro de vigencia que usan la vista y el
+  // desglose del Director: si alguno cambia, cambian juntos.
+  const lista = CARTERA.polizas
+    .filter((p) => VIVA(p) && diasPara(p.fecha_vencimiento) <= DIAS_VENCEN_HOY)
+    .sort((a, b) => String(a.fecha_vencimiento).localeCompare(String(b.fecha_vencimiento)));
+  // Mismo criterio que la pestaña «Por vencer» de Cartera, a donde lleva.
+  const en60 = CARTERA.polizas.filter((p) => {
+    const d = diasPara(p.fecha_vencimiento);
+    return VIVA(p) && d >= 0 && d <= 60;
+  }).length;
+  const mas = en60 ? `<button class="btn btn-ghost btn-sm vencen-mas" type="button"
+      onclick="irASeccion('cartera', 'vencen')">Ver todo lo que vence en 60 días (${en60})</button>` : '';
+  return (lista.length
+    ? `<ul class="lista-citas">${lista.map(itemVence).join('')}</ul>`
+    : `<p class="admin-vacio">Nada vence en los próximos ${DIAS_VENCEN_HOY} días.</p>`) + mas;
+}
+
+// El mes por componentes locales: con toISOString(), el último día del mes
+// a partir de las 18:00 ya contaba el mes siguiente (ver hoyISO()).
+function kpiPolizasMes() {
+  const listo = CARTERA.cargado && !CARTERA.error;
+  const mes = hoyISO().slice(0, 7);
+  const n = listo ? CARTERA.polizas.filter((p) => String(p.fecha_inicio || '').slice(0, 7) === mes).length : '—';
+  const pie = listo ? 'con fecha de inicio este mes'
+    : !window.sbClient ? 'sin conexión a la base'
+    : CARTERA.cargado ? 'no se pudo leer tu cartera'
+    : 'revisando tu cartera…';
+  return kpi('fa-file-contract', 'Pólizas del mes', n, pie);
+}
+
+function repintarVencenHoy() {
+  const cuerpo = $('#paVencenCuerpo');
+  if (cuerpo) cuerpo.innerHTML = bloqueVencenHoy();
+  const k = $('#paKpiPolizas');
+  if (k) k.innerHTML = kpiPolizasMes();
+}
+
+/* Un botón dentro del contenido que lleva a otra sección del panel. Los de
+   la barra lateral se enganchan una sola vez al arrancar y lo que se pinta
+   después no; así que se pulsa el de la barra, que también existe en el
+   celular aunque ahí esté oculto. `pestana` abre una pestaña de la sección. */
+function irASeccion(sec, pestana) {
+  const b = $(`.admin-nav-item[data-sec="${sec}"]`);
+  if (!b) return;
+  b.click();
+  if (pestana) { const t = $(`.tab-btn[data-tab="${pestana}"]`); if (t) t.click(); }
+  window.scrollTo(0, 0);
+}
 
 async function cargarCartera() {
   if (!window.sbClient) { CARTERA.error = 'Sin conexión a la base.'; CARTERA.cargado = true; return; }
