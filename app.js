@@ -6497,8 +6497,12 @@ async function cambiarEstadoCita(id, estado, boton) {
     if (error) throw error;
     const c = MIS_CITAS.find((x) => x.id === id);
     if (c) c.estado = estado;
+    // Se repinta la sección en la que está, no siempre «Mis citas»: desde
+    // «Mi día» lo sacaba de la pantalla sin mover el menú.
+    const actual = ($('.admin-nav-item.activo[data-sec]') || {}).dataset;
+    const sec = actual && SECCIONES_AGENTE[actual.sec] ? actual.sec : 'citas';
     const main = $('#paMain');
-    if (main) { main.innerHTML = SECCIONES_AGENTE.citas(); activarPanelAgente('citas'); }
+    if (main) { main.innerHTML = SECCIONES_AGENTE[sec](); activarPanelAgente(sec); }
     showToast({
       confirmada: 'Cita confirmada. El cliente ya cuenta contigo.',
       cancelada:  'Cita cancelada.',
@@ -6699,7 +6703,10 @@ function activarPanelAgente(sec) {
   if (sec === 'estadisticas') buildGraficasAgente();
   if (sec === 'agenda')    activarAgenda();
   if (sec === 'perfil')    activarPerfilAgente();
-  if (sec === 'citas')     activarCitasAgente();
+  // «Mi día» también pinta las próximas citas con Confirmar, Cancelar y «Ya
+  // la atendí». Solo se enganchaban en «Mis citas»: en «Mi día» se veían
+  // y no hacían nada.
+  if (sec === 'citas' || sec === 'inicio') activarCitasAgente();
   if (sec === 'clientes')  activarClientes();
   if (sec === 'actividad') activarActividad();
   if (sec === 'cartera')   activarTabsCartera();
