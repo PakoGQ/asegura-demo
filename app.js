@@ -4490,10 +4490,12 @@ function initPostular() {
    =========================================================================== */
 
 // `pagados`: claves «póliza|fecha» de los recibos marcados como pagados
-// (db/15_recibos.sql). `recibosOk` dice si esa tabla existe: sin ella,
-// Cobranza enseña los recibos pero no deja marcarlos.
+// (db/15_recibos.sql), y `pagadosEn`, cuándo se marcó cada uno: el reporte de
+// la aseguradora no deshace una marca hecha después de descargarlo.
+// `recibosOk` dice si esa tabla existe: sin ella, Cobranza enseña los recibos
+// pero no deja marcarlos.
 const CARTERA = { polizas: [], oportunidades: [], cargado: false, error: '',
-                  pagados: new Set(), recibosOk: false };
+                  pagados: new Set(), pagadosEn: new Map(), recibosOk: false };
 
 const OPORTUNIDAD_ETIQUETA = {
   cross_sell:           { txt: 'Venta cruzada',      clase: 'pill-ok'   },
@@ -4942,6 +4944,12 @@ function cuerpoCobranza(conAgente) {
     <p class="grafica-sub">Recibos de las pólizas que se pagan por mes, trimestre o semestre: los
       vencidos que nadie ha marcado como pagados (hasta ${DIAS_GRACIA} días) y los que vencen en los
       próximos ${DIAS_COBRANZA}. Las de pago anual no salen aquí: su recibo llega con la renovación.</p>
+    ${CARTERA.recibosOk && window.sbClient ? `<div class="cobranza-reporte">
+      <span><i class="fas fa-file-excel"></i>¿Ya bajaste «Pólizas pendientes» del portal de GNP?
+        Súbelo y los recibos pagados se marcan solos.</span>
+      <button class="btn btn-outline btn-sm" type="button" onclick="abrirReporteGNP()">
+        <i class="fas fa-file-import"></i> Subir reporte</button>
+    </div>` : ''}
     ${lista.length ? `<ul class="lista-citas">${lista.map((r) => itemRecibo(r, conAgente)).join('')}</ul>`
                    : '<p class="admin-vacio">Ningún recibo por cobrar.</p>'}
     ${pagados.length ? `<div class="cobranza-pie">
@@ -5001,12 +5009,14 @@ async function accionRecibo(ev) {
       // 23505: ya estaba marcado (desde otra pestaña, o lo marcó el Director).
       if (error && error.code !== '23505') throw error;
       CARTERA.pagados.add(clave);
+      CARTERA.pagadosEn.set(clave, Date.now());
       PAGADOS_AQUI.add(clave);
     } else if (accion === 'despagar') {
       const { error } = await sbClient.from('recibos_pagados').delete()
         .eq('poliza_id', p.id).eq('fecha_recibo', fecha);
       if (error) throw error;
       CARTERA.pagados.delete(clave);
+      CARTERA.pagadosEn.delete(clave);
       PAGADOS_AQUI.delete(clave);
     } else {
       const valor = accion === 'automatico';
@@ -5033,13 +5043,16 @@ document.addEventListener('click', accionRecibo);
 async function leerRecibosPagados() {
   try {
     const { data, error } = await sbClient.from('recibos_pagados')
-      .select('poliza_id, fecha_recibo').gte('fecha_recibo', diasDesde(-DIAS_GRACIA));
+      .select('poliza_id, fecha_recibo, created_at').gte('fecha_recibo', diasDesde(-DIAS_GRACIA));
     if (error) throw error;
-    CARTERA.pagados = new Set((data || []).map((r) =>
-      claveRecibo(r.poliza_id, String(r.fecha_recibo).slice(0, 10))));
+    const filas = (data || []).map((r) =>
+      [claveRecibo(r.poliza_id, String(r.fecha_recibo).slice(0, 10)), Date.parse(r.created_at) || 0]);
+    CARTERA.pagados = new Set(filas.map(([k]) => k));
+    CARTERA.pagadosEn = new Map(filas);
     CARTERA.recibosOk = true;
   } catch (e) {
     CARTERA.pagados = new Set();
+    CARTERA.pagadosEn = new Map();
     CARTERA.recibosOk = false;
     console.warn('Recibos pagados (¿falta db/15_recibos.sql?):', e.message || e);
   }
@@ -5186,16 +5199,257 @@ function activarTabsCartera() {
 }
 
 /* ===========================================================================
-   20. Importador de cartera desde CSV
+   20. Importadores: la cartera y el reporte de recibos pendientes
 
    El equipo tiene su cartera en Excel. Sin esto el CRM arranca vacío y nadie
    captura cientos de pólizas a mano — está anotado como el mayor riesgo de
    adopción del proyecto.
 
-   Se lee CSV y no .xlsx a propósito: leer Excel de verdad obliga a meter
-   SheetJS (~400KB), la primera dependencia nueva del proyecto después de
-   Chart.js, para ahorrarle al usuario un «Guardar como» que hace una vez.
+   Se leen .xlsx y CSV, sin librerías (23-dic-2026). Antes era solo CSV: leer
+   Excel parecía obligar a meter SheetJS, ~400 KB de código ajeno en una
+   página que maneja datos de clientes, para ahorrar un «Guardar como» que se
+   hacía una vez. El reporte de recibos cambió la cuenta: se sube cada semana,
+   y un «Guardar como» semanal es justo el paso que hace que nadie lo use. Un
+   .xlsx es un .zip con XML adentro, y el navegador ya trae lo necesario para
+   abrirlo: DecompressionStream y DOMParser.
    =========================================================================== */
+
+/* ── Leer el archivo, venga como venga ──────────────────────────────────────
+   Devuelve las filas como listas de texto. Reconoce:
+   · .xlsx — se lee la primera hoja visible.
+   · el «.xls» que en realidad es una página con una tabla, o texto separado
+     por tabuladores: así exportan muchos portales.
+   · CSV, separado por comas o por punto y coma.
+   El .xls binario de Excel 97-2003 no: hay que abrirlo y guardarlo como
+   .xlsx. Uno protegido con contraseña llega igual, y tampoco se puede leer. */
+async function leerTabla(archivo) {
+  const buf = await archivo.arrayBuffer();
+  const b = new Uint8Array(buf.slice(0, 4));
+  if (b[0] === 0x50 && b[1] === 0x4b) return leerXLSX(buf);             // «PK»: un .zip
+  if (b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0) {
+    throw errorAmigable('Es un Excel antiguo (.xls) o protegido con contraseña. Ábrelo en Excel, '
+      + 'guárdalo como .xlsx y vuelve a subirlo.');
+  }
+  const texto = decodificarTexto(buf);
+  return /<table[\s>]/i.test(texto) ? leerTablaHTML(texto) : parsearCSV(texto);
+}
+
+// Un error con un texto que se le puede enseñar al usuario tal cual. Los
+// demás (un XML roto, un fallo del navegador) se quedan en «no se pudo leer».
+const errorAmigable = (texto) => Object.assign(new Error(texto), { amigable: true });
+
+// Las filas vacías fuera, pero cada fila trae en `.n` su número en la hoja:
+// el «Fila 13» de un aviso tiene que ser la fila 13 que el agente ve en
+// Excel, aunque arriba haya un título y un renglón en blanco.
+const sinVacias = (filas) => filas.filter((f) => f.some((c) => String(c).trim() !== ''));
+
+function avisoLectura(caja, e) {
+  console.warn('No se pudo leer el archivo:', e);
+  caja.innerHTML = `<p class="imp-error">${esc(e && e.amigable ? e.message
+    : 'No se pudo leer el archivo. Si es un Excel, ábrelo y guárdalo de nuevo como .xlsx.')}</p>`;
+}
+
+/* El recuadro abre el selector de archivos al tocarlo y, en la computadora,
+   también acepta que le suelten el archivo encima. El selector se vacía al
+   elegir: si no, volver a elegir el mismo archivo no avisa de nada. */
+function engancharArchivo(recuadro, input, alElegir) {
+  input.addEventListener('change', () => {
+    const f = input.files[0];
+    input.value = '';
+    if (f) alElegir(f);
+  });
+  recuadro.addEventListener('dragover', (ev) => { ev.preventDefault(); recuadro.classList.add('imp-encima'); });
+  recuadro.addEventListener('dragleave', () => recuadro.classList.remove('imp-encima'));
+  recuadro.addEventListener('drop', (ev) => {
+    ev.preventDefault();
+    recuadro.classList.remove('imp-encima');
+    const f = ev.dataTransfer.files[0];
+    if (f) alElegir(f);
+  });
+}
+
+/* UTF-8 si lo es; si no, Windows-1252, que es como guarda Excel en Windows un
+   «CSV» a secas. Leído siempre como UTF-8, «Méndez» llegaba como «M�ndez».
+   Y UTF-16 si trae su marca, que es como sale el «Texto Unicode» de Excel. */
+function decodificarTexto(buf) {
+  const b = new Uint8Array(buf.slice(0, 2));
+  if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(buf);
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+  catch (e) { return new TextDecoder('windows-1252').decode(buf); }
+}
+
+// De una página con tablas, la que tenga más filas: la de los datos, no la
+// del membrete del reporte. DOMParser no ejecuta nada de lo que traiga.
+function leerTablaHTML(texto) {
+  const doc = new DOMParser().parseFromString(texto, 'text/html');
+  const tabla = [...doc.querySelectorAll('table')].sort((a, b) => b.rows.length - a.rows.length)[0];
+  if (!tabla) return [];
+  return sinVacias([...tabla.rows].map((tr, i) =>
+    Object.assign([...tr.cells].map((c) => c.textContent.replace(/\s+/g, ' ').trim()), { n: i + 1 })));
+}
+
+/* Un .zip se lee por el índice que trae al final: dónde empieza cada archivo
+   y cuánto mide comprimido. Devuelve una función que da el texto de un archivo
+   interno, o null si no existe. */
+async function abrirZip(buf) {
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  const danado = () => errorAmigable('El archivo está dañado o no es un Excel (.xlsx).');
+  // El índice termina con la firma 0x06054b50, a la que puede seguir un
+  // comentario de hasta 64 KB: se busca de atrás hacia adelante.
+  let fin = -1;
+  for (let i = u8.length - 22; i >= Math.max(0, u8.length - 22 - 0xffff); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { fin = i; break; }
+  }
+  if (fin < 0) throw danado();
+  const archivos = new Map();
+  let p = dv.getUint32(fin + 16, true);
+  for (let k = dv.getUint16(fin + 10, true); k > 0; k--) {
+    if (p + 46 > u8.length || dv.getUint32(p, true) !== 0x02014b50) throw danado();
+    const largo = dv.getUint16(p + 28, true);
+    const nombre = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + largo))
+      .replace(/\\/g, '/').replace(/^\//, '');
+    archivos.set(nombre, { metodo: dv.getUint16(p + 10, true),
+      tam: dv.getUint32(p + 20, true), local: dv.getUint32(p + 42, true) });
+    p += 46 + largo + dv.getUint16(p + 30, true) + dv.getUint16(p + 32, true);
+  }
+  return async (nombre) => {
+    const a = archivos.get(nombre);
+    if (!a) return null;
+    if (a.local + 30 > u8.length || dv.getUint32(a.local, true) !== 0x04034b50) throw danado();
+    // Los datos van tras la cabecera local, cuyo nombre y campo «extra»
+    // pueden medir distinto que en el índice.
+    const ini = a.local + 30 + dv.getUint16(a.local + 26, true) + dv.getUint16(a.local + 28, true);
+    const datos = u8.subarray(ini, ini + a.tam);
+    if (a.metodo === 0) return new TextDecoder().decode(datos);
+    if (a.metodo !== 8) throw danado();
+    let flujo;
+    try { flujo = new Blob([datos]).stream().pipeThrough(new DecompressionStream('deflate-raw')); }
+    catch (e) {
+      throw errorAmigable('Este navegador no puede abrir archivos .xlsx. Actualízalo, o guarda el '
+        + 'archivo como CSV y súbelo así.');
+    }
+    return new Response(flujo).text();
+  };
+}
+
+// Una ruta de las «relaciones» de un .xlsx, resuelta contra la carpeta de
+// quien la nombra: «worksheets/sheet1.xml» desde «xl/» es «xl/worksheets/…».
+function rutaZip(dir, destino) {
+  const partes = [];
+  (destino.startsWith('/') ? destino.slice(1) : dir + destino).split('/').forEach((s) => {
+    if (s === '..') partes.pop(); else if (s && s !== '.') partes.push(s);
+  });
+  return partes.join('/');
+}
+
+// «AB12» → 27: la columna, contada desde 0.
+const columnaXLSX = (ref) => [...ref.replace(/\d+$/, '').toUpperCase()]
+  .reduce((n, l) => n * 26 + l.charCodeAt(0) - 64, 0) - 1;
+
+// El texto de una celda o de un texto compartido: sus <t>, sin las lecturas
+// fonéticas (<rPh>) que Excel guarda junto a algunos textos.
+const textoXML = (n) => [...n.getElementsByTagNameNS('*', 't')]
+  .filter((t) => t.parentNode.localName !== 'rPh').map((t) => t.textContent).join('');
+
+/* Excel cuenta las fechas en días desde el 30-dic-1899 (desde el 1-ene-1904 en
+   los libros «1904» de Mac). Se cuenta en UTC a propósito: es aritmética de
+   calendario, sin hora, y así el horario local no la mueve. Fuera de 1950 a
+   2099 no se toma como fecha: un 5 suelto no es el 4 de enero de 1900. */
+function serialAFecha(n, d1904) {
+  if (!Number.isFinite(n)) return null;
+  const d = new Date(Date.UTC(d1904 ? 1904 : 1899, d1904 ? 0 : 11, d1904 ? 1 : 30) + Math.floor(n) * 86400000);
+  const y = d.getUTCFullYear();
+  if (y < 1950 || y > 2099) return null;
+  return `${y}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+/* Qué estilos de celda son fecha y cuáles porcentaje. Excel guarda una fecha
+   como un número con formato de fecha: sin mirar el estilo, «15/12/2026»
+   llegaba como 46371. Los formatos 14 a 17, 22, 27 a 36 y 50 a 58 son los de
+   fecha que Excel trae de fábrica; el 9 y el 10, los de porcentaje. */
+function tiposDeEstilo(estilos) {
+  if (!estilos) return [];
+  const propios = new Map([...estilos.getElementsByTagNameNS('*', 'numFmt')]
+    .map((f) => [Number(f.getAttribute('numFmtId')), f.getAttribute('formatCode') || '']));
+  const xfs = estilos.getElementsByTagNameNS('*', 'cellXfs')[0];
+  return (xfs ? [...xfs.children].filter((e) => e.localName === 'xf') : []).map((xf) => {
+    const id = Number(xf.getAttribute('numFmtId') || 0);
+    if (id === 9 || id === 10) return 'pct';
+    if ((id >= 14 && id <= 17) || id === 22 || (id >= 27 && id <= 36) || (id >= 50 && id <= 58)) return 'fecha';
+    // De un formato propio se quita lo que va entre comillas, lo escapado y
+    // lo que va entre corchetes (colores, moneda) antes de buscarle d, m o y.
+    const codigo = (propios.get(id) || '').replace(/"[^"]*"|\\.|\[[^\]]*\]/g, '');
+    if (codigo.includes('%')) return 'pct';
+    return /[dmy]/i.test(codigo) ? 'fecha' : '';
+  });
+}
+
+function valorCelda(c, textos, tipos, d1904) {
+  const hijo = (nombre) => [...c.children].find((e) => e.localName === nombre);
+  const t = c.getAttribute('t') || 'n';
+  const crudo = hijo('v') ? hijo('v').textContent : '';
+  if (t === 's') return textos[Number(crudo)] ?? '';
+  if (t === 'inlineStr') return hijo('is') ? textoXML(hijo('is')) : '';
+  if (t === 'e') return '';                              // #N/A, #¡VALOR!…
+  if (t === 'b') return crudo === '1' ? 'VERDADERO' : 'FALSO';
+  if (t !== 'n' || crudo === '') return crudo;           // texto de fórmula, o fecha ISO
+  const n = Number(crudo);
+  const tipo = tipos[Number(c.getAttribute('s') || 0)];
+  if (tipo === 'fecha') return serialAFecha(n, d1904) || crudo;
+  if (tipo === 'pct') return `${+(n * 100).toFixed(6)}%`;
+  // Excel guarda 0.1 + 0.2 como 0.30000000000000004: se redondea a 15 cifras.
+  return String(+n.toPrecision(15));
+}
+
+async function leerXLSX(buf) {
+  const leer = await abrirZip(buf);
+  const xml = async (ruta) => {
+    const t = ruta ? await leer(ruta) : null;
+    return t ? new DOMParser().parseFromString(t, 'application/xml') : null;
+  };
+  // Por nombre local y no por etiqueta: hay programas que escriben <x:row>.
+  const todos = (n, nombre) => (n ? [...n.getElementsByTagNameNS('*', nombre)] : []);
+  // Las partes del libro se encuentran por sus «relaciones» y no por nombre
+  // fijo: no todos los programas las llaman como Excel.
+  const relaciones = async (ruta) => {
+    const dir = ruta.slice(0, ruta.lastIndexOf('/') + 1);
+    return todos(await xml(`${dir}_rels/${ruta.slice(dir.length)}.rels`), 'Relationship').map((r) => ({
+      id: r.getAttribute('Id'), tipo: r.getAttribute('Type') || '',
+      ruta: rutaZip(dir, r.getAttribute('Target') || ''),
+    }));
+  };
+  const deTipo = (rels, tipo) => (rels.find((r) => r.tipo.endsWith('/' + tipo)) || {}).ruta;
+
+  const rutaLibro = deTipo(await relaciones(''), 'officeDocument') || 'xl/workbook.xml';
+  const libro = await xml(rutaLibro);
+  if (!libro) throw errorAmigable('El archivo está dañado o no es un Excel (.xlsx).');
+  const rels = await relaciones(rutaLibro);
+  const hoja = todos(libro, 'sheet').find((s) => !/hidden/i.test(s.getAttribute('state') || ''));
+  const rid = hoja && [...hoja.attributes].find((a) =>
+    a.localName === 'id' && /relationships/.test(a.namespaceURI || ''));
+  const doc = await xml(rid && (rels.find((r) => r.id === rid.value) || {}).ruta);
+  if (!doc) throw errorAmigable('El Excel no tiene ninguna hoja con datos.');
+
+  const textos = todos(await xml(deTipo(rels, 'sharedStrings')), 'si').map(textoXML);
+  const tipos = tiposDeEstilo(await xml(deTipo(rels, 'styles')));
+  const pr = todos(libro, 'workbookPr')[0];
+  const d1904 = /^(1|true)$/i.test((pr && pr.getAttribute('date1904')) || '');
+
+  // El número de cada fila es el de la hoja (`r`): las vacías no se escriben.
+  let n = 0;
+  return sinVacias(todos(doc, 'row').map((row) => {
+    n = Number(row.getAttribute('r')) || n + 1;
+    const fila = [];
+    let col = 0;
+    [...row.children].filter((e) => e.localName === 'c').forEach((c) => {
+      const ref = c.getAttribute('r');
+      if (ref) col = columnaXLSX(ref);
+      fila[col++] = valorCelda(c, textos, tipos, d1904);
+    });
+    return Object.assign(Array.from(fila, (x) => (x == null ? '' : String(x).trim())), { n });
+  }));
+}
 
 /* Parser de CSV de verdad, no un `split(',')`: los nombres traen comas
    («Pérez, S.A. de C.V.»), las notas traen comillas y saltos de línea, y
@@ -5204,6 +5458,14 @@ function parsearCSV(texto) {
   const filas = [];
   let campo = '', fila = [], enComillas = false;
   texto = texto.replace(/^﻿/, '').replace(/\r\n?/g, '\n');  // BOM de Excel + CRLF
+  // El separador lo dice la primera línea. Con tabuladores es el «.xls» que
+  // en realidad es texto, y ahí una coma es parte del dato: «$9,781.37». Si
+  // no, el que más aparezca entre coma y punto y coma, porque Excel usa uno u
+  // otro según el idioma de la computadora. Antes valían los dos a la vez, y
+  // un punto y coma dentro de un dato partía la fila en dos.
+  const linea1 = texto.split('\n', 1)[0].replace(/"[^"]*"/g, '');
+  const veces = (c) => linea1.split(c).length - 1;
+  const sep = veces('\t') ? '\t' : veces(';') > veces(',') ? ';' : ',';
   for (let i = 0; i < texto.length; i++) {
     const c = texto[i];
     if (enComillas) {
@@ -5211,12 +5473,12 @@ function parsearCSV(texto) {
         if (texto[i + 1] === '"') { campo += '"'; i++; } else enComillas = false;
       } else campo += c;
     } else if (c === '"') enComillas = true;
-    else if (c === ',' || c === ';') { fila.push(campo); campo = ''; }
+    else if (c === sep) { fila.push(campo); campo = ''; }
     else if (c === '\n') { fila.push(campo); filas.push(fila); fila = []; campo = ''; }
     else campo += c;
   }
   if (campo !== '' || fila.length) { fila.push(campo); filas.push(fila); }
-  return filas.filter((f) => f.some((c) => c.trim() !== ''));
+  return sinVacias(filas.map((f, i) => Object.assign(f, { n: i + 1 })));
 }
 
 const COLUMNAS_IMPORT = [
@@ -5257,33 +5519,61 @@ const normaliza = (s) => String(s || '').toLowerCase().trim()
   // editor y cualquier guardado en otra codificación los rompe sin que se note.
   .normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-function adivinarMapeo(cabeceras) {
+/* Cada dato busca su columna: primero por nombre exacto, todos; después, los
+   que falten, una cabecera que CONTENGA el sinónimo, entre las que nadie tomó.
+   En ese orden porque, de uno en uno, el «recibo» del folio se quedaba con
+   «Estatus del recibo» antes de que el estatus la reclamara: una cabecera no
+   puede ser de dos datos. */
+function adivinarMapeo(cabeceras, columnas = COLUMNAS_IMPORT, sinonimos = SINONIMOS) {
   const mapa = {};
-  COLUMNAS_IMPORT.forEach(({ clave }) => {
-    const opciones = (SINONIMOS[clave] || []).map(normaliza);
-    const i = cabeceras.findIndex((h) => opciones.includes(normaliza(h)));
-    // Segundo intento, más laxo: que la cabecera contenga el sinónimo.
-    const j = i >= 0 ? i : cabeceras.findIndex((h) => opciones.some((o) => normaliza(h).includes(o)));
-    if (j >= 0) mapa[clave] = j;
-  });
+  const usadas = new Set();
+  const cab = cabeceras.map(normaliza);
+  const buscar = (clave, coincide) => {
+    if (mapa[clave] !== undefined) return;
+    const ops = (sinonimos[clave] || []).map(normaliza);
+    const i = cab.findIndex((h, j) => h && !usadas.has(j) && ops.some((o) => coincide(h, o)));
+    if (i >= 0) { mapa[clave] = i; usadas.add(i); }
+  };
+  columnas.forEach(({ clave }) => buscar(clave, (h, o) => h === o));
+  columnas.forEach(({ clave }) => buscar(clave, (h, o) => h.includes(o)));
   return mapa;
+}
+
+// Los reportes suelen traer arriba un título y la fecha. La cabecera es la
+// primera fila, de las primeras 15, en la que están las columnas obligatorias.
+function buscarCabecera(filas, columnas, sinonimos) {
+  for (let i = 0; i < Math.min(15, filas.length); i++) {
+    const mapa = adivinarMapeo(filas[i], columnas, sinonimos);
+    if (columnas.every((c) => !c.obligatoria || mapa[c.clave] !== undefined)) return i;
+  }
+  return 0;
 }
 
 /* Fechas: Excel en español escupe dd/mm/aaaa, y `new Date()` lo lee como
    mes/día. Se convierte a mano; una fecha mal leída no falla, solo guarda el
-   año equivocado, que es peor. */
+   año equivocado, que es peor. Se aceptan también la hora detrás, el mes con
+   letra («15-dic-2026»), los separadores con espacios del portal de GNP
+   («01 - 12 - 2026») y el número de serie de Excel. Una fecha imposible
+   (31 de febrero) se rechaza aquí: en la base tumbaba la importación entera. */
+const MESES_LETRA = { ene: 1, jan: 1, feb: 2, mar: 3, abr: 4, apr: 4, may: 5, jun: 6, jul: 7,
+                      ago: 8, aug: 8, sep: 9, set: 9, oct: 10, nov: 11, dic: 12, dec: 12 };
 function aFechaISO(v) {
-  const s = String(v || '').trim();
+  const s = normaliza(v);
   if (!s) return null;
-  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
-  m = s.match(/^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})$/);
-  if (m) {
-    let [, d, mes, a] = m;
+  let a, mes, d;
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)/);
+  if (m) [, a, mes, d] = m;
+  else if ((m = s.match(/^(\d{1,2})\s*[/\-.\s]\s*(\d{1,2}|[a-z]{3,})\.?\s*[/\-.\s]\s*(\d{4}|\d{2})(?!\d)/))) {
+    [, d, mes, a] = m;
+    if (/[a-z]/.test(mes)) mes = MESES_LETRA[mes.slice(0, 3)];
     if (a.length === 2) a = (Number(a) > 50 ? '19' : '20') + a;
-    return `${a}-${mes.padStart(2, '0')}-${d.padStart(2, '0')}`;
-  }
-  return null;
+  } else if (/^\d{5}(\.\d+)?$/.test(s)) {
+    return serialAFecha(Number(s), false);
+  } else return null;
+  const f = new Date(Number(a), Number(mes) - 1, Number(d));
+  if (!mes || f.getFullYear() !== Number(a) || f.getMonth() !== Number(mes) - 1
+      || f.getDate() !== Number(d)) return null;
+  return fechaISO(f);
 }
 
 const aNumero = (v) => {
@@ -5381,7 +5671,7 @@ function validarFila(celdas, mapa, nFila) {
    Tres pasos en un modal: pegar/elegir archivo → revisar el mapeo y la vista
    previa → importar. El paso del medio existe porque nadie titula sus columnas
    igual, y porque conviene enseñar qué se va a guardar antes de guardarlo.  */
-const IMPORT = { filas: [], cabeceras: [], mapa: {}, validadas: [], agenteId: null };
+const IMPORT = { filas: [], cabeceras: [], inicio: 0, mapa: {}, validadas: [], agenteId: null };
 
 function abrirImportador() {
   if (!$('#modalImportar')) {
@@ -5404,14 +5694,14 @@ function abrirImportador() {
 function pintarImportPaso1() {
   $('#impCuerpo').innerHTML = `
     <p class="modal-texto">
-      Exporta tu Excel con <b>Archivo → Guardar como → CSV UTF-8</b> y súbelo aquí.
-      Una fila por póliza; si un cliente tiene varias, se repite su nombre.
+      Sube tu Excel tal cual (.xlsx) o un CSV. Una fila por póliza; si un
+      cliente tiene varias, se repite su nombre.
     </p>
 
     <label class="imp-soltar" for="impArchivo">
-      <i class="fas fa-file-csv"></i>
-      <span>Elige tu archivo .csv</span>
-      <input type="file" id="impArchivo" accept=".csv,text/csv" class="oculto">
+      <i class="fas fa-file-excel"></i>
+      <span>Elige tu archivo (.xlsx o .csv)</span>
+      <input type="file" id="impArchivo" accept=".xlsx,.xls,.csv,.txt" class="oculto">
     </label>
 
     <details class="imp-ayuda">
@@ -5428,27 +5718,23 @@ function pintarImportPaso1() {
 
     <div id="impAviso"></div>`;
 
-  $('#impArchivo').addEventListener('change', (ev) => {
-    const f = ev.target.files[0];
-    if (!f) return;
-    const lector = new FileReader();
-    lector.onload = () => procesarCSV(String(lector.result));
-    lector.onerror = () => { $('#impAviso').innerHTML =
-      '<p class="imp-error">No se pudo leer el archivo.</p>'; };
-    // UTF-8 explícito: Excel en Windows guarda en Latin-1 y sin esto los
-    // acentos entran rotos, el mismo problema que costó una sesión entera.
-    lector.readAsText(f, 'UTF-8');
-  });
+  // La codificación (UTF-8 o la de Excel en Windows) la resuelve
+  // `leerTabla`: leída a la fuerza como UTF-8, los acentos entraban rotos.
+  engancharArchivo($('#impCuerpo .imp-soltar'), $('#impArchivo'), (f) =>
+    leerTabla(f).then(procesarFilasCartera).catch((e) => avisoLectura($('#impAviso'), e)));
 }
 
-async function procesarCSV(texto) {
-  const filas = parsearCSV(texto);
-  if (filas.length < 2) {
+async function procesarFilasCartera(filas) {
+  // «Tal cual»: si arriba viene un título o la fecha, la cabecera es la
+  // primera fila con las columnas obligatorias, como en el reporte de recibos.
+  const i = buscarCabecera(filas, COLUMNAS_IMPORT, SINONIMOS);
+  if (filas.length < i + 2) {
     $('#impAviso').innerHTML = '<p class="imp-error">El archivo no tiene filas de datos.</p>';
     return;
   }
-  IMPORT.cabeceras = filas[0];
-  IMPORT.filas = filas.slice(1);
+  IMPORT.inicio = i;
+  IMPORT.cabeceras = filas[i];
+  IMPORT.filas = filas.slice(i + 1);
   IMPORT.mapa = adivinarMapeo(IMPORT.cabeceras);
   // El Director necesita su equipo para poder elegir a quién asignarle la
   // cartera. Si entró directo a Cartera sin pasar por Equipo, todavía no está.
@@ -5512,7 +5798,8 @@ function pintarImportPaso2() {
     const falta = COLUMNAS_IMPORT.filter((c) => c.obligatoria && IMPORT.mapa[c.clave] === undefined);
     if (falta.length) { pintarImportPaso2(); return; }
     IMPORT.agenteId = soyDirector ? $('#impAgente').value : MI_USUARIO_ID;
-    IMPORT.validadas = IMPORT.filas.map((f, i) => validarFila(f, IMPORT.mapa, i + 2));
+    // `.n` es la fila de la hoja (sinVacias). La cuenta es por si no viene.
+    IMPORT.validadas = IMPORT.filas.map((f, i) => validarFila(f, IMPORT.mapa, f.n || IMPORT.inicio + i + 2));
     pintarImportPaso3();
   });
 }
@@ -5658,6 +5945,462 @@ function recargarSeccionCartera() {
 function entrarACartera(repintar) {
   if (CARTERA.cargado) { activarTabsCartera(); return; }
   cargarCartera().then(() => { repintar(); activarTabsCartera(); });
+}
+
+/* ── El reporte «Pólizas pendientes» de GNP (23-dic-2026) ─────────────────────
+   El portal de la aseguradora no tiene API, y entrar con la contraseña de cada
+   agente lo prohíben las condiciones de uso del propio portal. Lo que sí se
+   puede: el agente baja el reporte —un minuto— y lo sube aquí. Trae una fila
+   por recibo SIN PAGAR, de todos los ramos y conductos, incluidos los que aún
+   no vencen. De ahí sale:
+
+   · Lo pagado. Un recibo ya vencido que no viene en el reporte se pagó, y se
+     marca solo: es lo que antes se hacía a mano con «Ya pagó».
+   · Lo pendiente. Uno que sí viene se debe, aunque esté marcado como pagado,
+     salvo que la marca sea posterior al reporte.
+   · Quién cobra. El conducto «Banco» es cargo automático; «Intermediario»,
+     el agente. Si un cargo automático no pasó, la póliza se queda a la vista
+     en Cobranza hasta que se pague: esconderla ahí sería lo peor.
+   · La forma de pago real, por el largo del periodo de cada recibo. Una póliza
+     importada sin forma de pago se toma como anual y nunca tendría recibos.
+
+   Las fechas de los recibos se siguen calculando (sección de cobranza): cada
+   fila se empata con el recibo calculado más cercano a su «Periodo desde».
+   Antes de guardar se enseña todo lo que va a cambiar.
+
+   Nombres de columna, conductos y estatus son los del portal de GNP. [VAXTI] */
+const COLUMNAS_REPORTE = [
+  { clave: 'numero',   etiqueta: 'No. de póliza',          obligatoria: true  },
+  { clave: 'desde',    etiqueta: 'Periodo desde',          obligatoria: true  },
+  { clave: 'hasta',    etiqueta: 'Periodo hasta',          obligatoria: false },
+  { clave: 'folio',    etiqueta: 'No. de recibo / folio',  obligatoria: false },
+  { clave: 'estatus',  etiqueta: 'Estatus del recibo',     obligatoria: false },
+  { clave: 'monto',    etiqueta: 'Monto',                  obligatoria: false },
+  { clave: 'conducto', etiqueta: 'Conducto',               obligatoria: false },
+  { clave: 'cliente',  etiqueta: 'Cliente',                obligatoria: false },
+  { clave: 'ramo',     etiqueta: 'Ramo',                   obligatoria: false },
+];
+const SINONIMOS_REPORTE = {
+  numero:   ['no. de poliza', 'no de poliza', 'numero de poliza', 'num. poliza', 'poliza'],
+  desde:    ['periodo desde', 'vigencia desde', 'fecha desde', 'desde'],
+  hasta:    ['periodo hasta', 'vigencia hasta', 'fecha hasta', 'hasta'],
+  folio:    ['no. de recibo/ folio', 'no. de recibo/folio', 'no. de recibo', 'numero de recibo', 'folio', 'recibo'],
+  estatus:  ['estatus del recibo', 'estatus', 'estado', 'situacion'],
+  monto:    ['monto', 'importe', 'prima total', 'total'],
+  conducto: ['conducto', 'conducto de cobro', 'forma de cobro', 'medio de pago'],
+  cliente:  ['nombre de cliente', 'cliente', 'contratante', 'asegurado'],
+  ramo:     ['ramo', 'linea de negocio', 'producto'],
+};
+// Días tras la fecha del recibo en que un cargo automático pendiente deja de
+// estar «en proceso» y pasa a «no pasó». Es una estimación, no un plazo de
+// la aseguradora; un estatus de rechazo cuenta desde el primer día.
+const DIAS_CARGO = 5;
+
+const REPORTE = { cabeceras: [], filas: [], inicio: 0, mapa: {}, corte: '', corteMs: 0, analisis: null };
+
+// El número de póliza sin guiones, espacios ni ceros a la izquierda: el
+// reporte lo trae como «000000123456789» y la cartera, como venga.
+const clavePoliza = (n) => String(n || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^0+(?=\d)/, '');
+
+const sumarDias = (iso, n) => {
+  const [y, m, d] = String(iso).slice(0, 10).split('-').map(Number);
+  return fechaISO(new Date(y, m - 1, d + n));
+};
+const diasEntre = (a, b) => Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000);
+
+/* El estatus del reporte, en cuatro. Lo cancelado no se cobra ni se da por
+   pagado. Lo rechazado es un cargo que el banco no pasó. Lo pagado no debería
+   venir en un reporte de pendientes, pero si viene se respeta, y sin
+   confundir «No pagado» con «Pagado». Todo lo demás —«Pendiente», «Pendiente
+   exigible»— es por cobrar. */
+function estadoEnReporte(txt) {
+  const s = normaliza(txt);
+  if (/cancel/.test(s)) return 'cancelado';
+  if (/rechaz/.test(s)) return 'rechazado';
+  if (/pagad|aplicad|cobrad|liquidad/.test(s) && !/\b(no|sin|por)\b/.test(s)) return 'pagado';
+  return 'pendiente';
+}
+
+// Quién cobra, según el conducto. Lo que no se reconoce no cambia nada.
+function cargoAutomaticoDe(txt) {
+  const s = normaliza(txt);
+  if (!s) return null;
+  if (/intermediario|agente|ventanilla|efectivo|referenci|deposito|transferencia|caja/.test(s)) return false;
+  if (/banco|bancari|tarjeta|domicili|cargo|clabe|cuenta|nomina|automatic/.test(s)) return true;
+  return null;
+}
+
+// La forma de pago, por los días que cubre el recibo.
+function formaPagoDePeriodo(desde, hasta) {
+  if (!desde || !hasta) return null;
+  const dias = diasEntre(desde, hasta);
+  if (dias >= 27 && dias <= 32) return 'mensual';
+  if (dias >= 88 && dias <= 93) return 'trimestral';
+  if (dias >= 179 && dias <= 185) return 'semestral';
+  if (dias >= 364 && dias <= 367) return 'anual';
+  return null;
+}
+
+// El recibo calculado de una fila: el más cercano a su «Periodo desde», con
+// hasta 15 días de diferencia. Los días 29 a 31 no caen igual en todos los
+// meses, y la aseguradora puede recortarlos distinto que aquí.
+function reciboDeFila(p, desde) {
+  return recibosDe(p, sumarDias(desde, -15), sumarDias(desde, 15))
+    .sort((a, b) => Math.abs(diasEntre(a.fecha, desde)) - Math.abs(diasEntre(b.fecha, desde)))[0] || null;
+}
+
+function motivoSinRecibo(p, f) {
+  if (!VIVA(p)) {
+    return `en la cartera está como «${(ESTATUS_POLIZA[p.estatus] || {}).txt || p.estatus}»: `
+      + 'vuelve a importarla para ponerla al día';
+  }
+  if (!p.forma_pago) return 'en la cartera no tiene forma de pago, y el periodo del recibo no dice cuál es';
+  if (!MESES_RECIBO[p.forma_pago]) return 'se paga en un solo recibo al año, que no sale en Cobranza';
+  if (f.desde >= sumarDias(p.fecha_vencimiento, -15)) {
+    return `es de la vigencia siguiente (la registrada vence el ${fechaCorta(p.fecha_vencimiento)}): `
+      + 'vuelve a importar la cartera';
+  }
+  if (p.fecha_inicio && f.desde < String(p.fecha_inicio).slice(0, 10)) return 'es de antes de la vigencia registrada';
+  return `no cuadra con las fechas de la póliza (vence el ${fechaCorta(p.fecha_vencimiento)})`;
+}
+
+function leerFilaReporte(celdas, mapa, nFila) {
+  const v = (k) => (mapa[k] === undefined ? '' : String(celdas[mapa[k]] ?? '').trim());
+  const numero = v('numero');
+  const desde = aFechaISO(v('desde'));
+  const errores = [];
+  if (!numero) errores.push('sin número de póliza');
+  if (!desde) errores.push(`«Periodo desde» no es una fecha: «${v('desde') || 'vacío'}»`);
+  return { fila: nFila, ok: !errores.length, errores, numero, desde, hasta: aFechaISO(v('hasta')),
+    folio: v('folio'), estatus: v('estatus'), monto: aNumero(v('monto')), conducto: v('conducto'),
+    cliente: v('cliente'), ramo: v('ramo') };
+}
+
+/* Lo que el reporte cambia en la cartera, sin tocar nada todavía. `corte` es
+   la fecha del reporte: un recibo que vence después no se da por pagado
+   aunque no venga, porque el reporte no podía saberlo. */
+function analizarReporte(filas, corte, corteMs) {
+  const res = { leidas: filas.filter((f) => f.ok), malas: filas.filter((f) => !f.ok),
+    fuera: [], sinRecibo: [], pendientes: [], fallidos: [], cancelados: [],
+    pagar: [], despagar: [], recientes: [], cambios: [], conductosRaros: new Set(), agentes: new Map() };
+
+  const porClave = new Map();
+  CARTERA.polizas.forEach((p) => {
+    const k = clavePoliza(p.numero_poliza);
+    if (k) porClave.set(k, [...(porClave.get(k) || []), p]);
+  });
+  const dePoliza = new Map();                    // id → { p, filas }
+  res.leidas.forEach((f) => {
+    const cands = porClave.get(clavePoliza(f.numero));
+    if (!cands) { res.fuera.push(f); return; }
+    // Si el número se repite entre aseguradoras, la de GNP. [VAXTI]
+    const p = cands.find((x) => /gnp|grupo nacional/i.test(x.aseguradora || '')) || cands[0];
+    if (!dePoliza.has(p.id)) dePoliza.set(p.id, { p, filas: [] });
+    dePoliza.get(p.id).filas.push(f);
+  });
+
+  const porCobrar = new Set();                   // claves de recibo que el reporte trae pendientes
+  const cancelados = new Set();                  // ni pagados ni por cobrar: no se tocan
+  const conForma = new Map();                    // id → la póliza con la forma de pago del reporte
+  dePoliza.forEach(({ p, filas: fs }) => {
+    res.agentes.set(p.agente_id, p.agente_nombre || '');
+    // La forma de pago se corrige si todas las filas con periodo dicen lo
+    // mismo y la cartera dice otra cosa.
+    const formas = new Set(fs.map((f) => formaPagoDePeriodo(f.desde, f.hasta)).filter(Boolean));
+    const forma = formas.size === 1 ? [...formas][0] : null;
+    const q = forma && forma !== p.forma_pago ? { ...p, forma_pago: forma } : p;
+    conForma.set(p.id, q);
+
+    fs.forEach((f) => {
+      f.poliza = p;
+      f.estado = estadoEnReporte(f.estatus);
+      f.recibo = reciboDeFila(q, f.desde);
+      if (!f.recibo) { f.motivo = motivoSinRecibo(q, f); res.sinRecibo.push(f); return; }
+      const k = claveRecibo(p.id, f.recibo.fecha);
+      if (f.estado === 'cancelado') { cancelados.add(k); res.cancelados.push(f); return; }
+      // Uno que el reporte da por pagado se queda fuera de `porCobrar`, y si
+      // ya venció se marca abajo con los demás pagados.
+      if (f.estado === 'pagado' || porCobrar.has(k)) return;
+      porCobrar.add(k);
+      res.pendientes.push(f);
+    });
+
+    // Quién cobra: el conducto del recibo más reciente que lo diga.
+    fs.forEach((f) => { if (f.conducto && cargoAutomaticoDe(f.conducto) === null) res.conductosRaros.add(f.conducto); });
+    const ultimo = fs.filter((f) => cargoAutomaticoDe(f.conducto) !== null)
+      .sort((a, b) => b.desde.localeCompare(a.desde))[0];
+    const automatico = ultimo ? cargoAutomaticoDe(ultimo.conducto) : null;
+    const fallidos = !automatico ? [] : res.pendientes.filter((f) => f.poliza === p
+      && (f.estado === 'rechazado' || f.recibo.fecha <= sumarDias(corte, -DIAS_CARGO)));
+    res.fallidos.push(...fallidos);
+    const cargo = automatico === null ? !!p.cobro_automatico : automatico && !fallidos.length;
+    if (cargo !== !!p.cobro_automatico || q !== p) {
+      res.cambios.push({ p, forma_pago: q.forma_pago, cobro_automatico: cargo, fallo: fallidos.length > 0 });
+    }
+  });
+
+  // Lo vencido que no viene en el reporte, se pagó. Solo de los agentes con
+  // algo en el reporte: si de uno no viene nada, puede tenerlo todo pagado o
+  // ser un reporte que no es suyo, y eso no se adivina.
+  const desde = diasDesde(-DIAS_GRACIA);
+  CARTERA.polizas.filter((p) => res.agentes.has(p.agente_id)).forEach((p) => {
+    recibosDe(conForma.get(p.id) || p, desde, corte).forEach((r) => {
+      const k = claveRecibo(p.id, r.fecha);
+      if (!porCobrar.has(k) && !cancelados.has(k) && !CARTERA.pagados.has(k)) res.pagar.push(r);
+    });
+  });
+
+  // Lo que el reporte trae pendiente y aquí está como pagado vuelve a la
+  // lista, salvo que se haya marcado después de bajar el reporte.
+  res.pendientes.forEach((f) => {
+    const k = claveRecibo(f.poliza.id, f.recibo.fecha);
+    if (!CARTERA.pagados.has(k)) return;
+    ((CARTERA.pagadosEn.get(k) || 0) > corteMs ? res.recientes : res.despagar).push(f);
+  });
+
+  const porFecha = (a, b) => (a.fecha || a.recibo.fecha).localeCompare(b.fecha || b.recibo.fecha);
+  [res.pendientes, res.fallidos, res.despagar, res.recientes, res.cancelados, res.pagar].forEach((l) => l.sort(porFecha));
+  return res;
+}
+
+function abrirReporteGNP() {
+  if (!$('#modalReporte')) {
+    document.body.insertAdjacentHTML('beforeend', `
+      <div class="modal-overlay" id="modalReporte">
+        <div class="modal modal-ancho">
+          <div class="modal-header">
+            <h3 class="modal-title">Reporte de pólizas pendientes</h3>
+            <button class="modal-close" onclick="closeModal('modalReporte')" aria-label="Cerrar">
+              <i class="fas fa-times"></i></button>
+          </div>
+          <div id="repCuerpo"></div>
+        </div>
+      </div>`);
+  }
+  pintarReportePaso1();
+  openModal('modalReporte');
+}
+
+function pintarReportePaso1() {
+  const cobra = $('#pdMain') ? 'el agente' : 'tú';
+  $('#repCuerpo').innerHTML = `
+    <p class="modal-texto">En el portal de intermediarios de GNP abre <b>Pólizas pendientes</b>,
+      descarga el reporte y súbelo aquí tal cual. Tu usuario y tu contraseña de GNP no se piden
+      ni se guardan.</p>
+
+    <label class="imp-soltar" for="repArchivo">
+      <i class="fas fa-file-excel"></i>
+      <span>Elige el reporte (.xlsx)</span>
+      <input type="file" id="repArchivo" accept=".xlsx,.xls,.csv,.txt,.htm,.html" class="oculto">
+    </label>
+
+    <details class="imp-ayuda">
+      <summary>¿Qué se hace con el reporte?</summary>
+      <ul class="imp-lista">
+        <li>Un recibo que ya venció y no viene en el reporte, se pagó: se marca solo.</li>
+        <li>Uno que sí viene se debe, aunque esté marcado como pagado.</li>
+        <li>El conducto dice quién cobra: «Banco» es cargo automático; «Intermediario», ${cobra}.</li>
+        <li>El periodo de cada recibo corrige la forma de pago si en la cartera está distinta.</li>
+      </ul>
+      <p class="modal-texto">Antes de guardar nada, te enseña qué va a cambiar.</p>
+    </details>
+
+    <div id="repAviso"></div>`;
+  engancharArchivo($('#repCuerpo .imp-soltar'), $('#repArchivo'), procesarReporte);
+}
+
+async function procesarReporte(archivo) {
+  const aviso = $('#repAviso');
+  aviso.innerHTML = '<p class="modal-texto"><i class="fas fa-spinner fa-spin"></i> Leyendo el reporte…</p>';
+  let filas;
+  try { filas = await leerTabla(archivo); }
+  catch (e) { avisoLectura(aviso, e); return; }
+  const i = buscarCabecera(filas, COLUMNAS_REPORTE, SINONIMOS_REPORTE);
+  // Sin filas no se marca nada como pagado: sin ninguna póliza no se sabe de
+  // quién es el reporte, y un archivo vacío por error lo daría todo por pagado.
+  if (filas.length < i + 2) {
+    aviso.innerHTML = `<p class="imp-error">El archivo no trae ningún recibo. Sin pólizas no se puede
+      saber de quién es, así que no se marca nada como pagado.</p>`;
+    return;
+  }
+  REPORTE.inicio = i;
+  REPORTE.cabeceras = filas[i];
+  REPORTE.filas = filas.slice(i + 1);
+  REPORTE.mapa = adivinarMapeo(REPORTE.cabeceras, COLUMNAS_REPORTE, SINONIMOS_REPORTE);
+  // La fecha del reporte es la del archivo: al descargarlo, el navegador le
+  // pone la hora de la descarga. Nunca después de ahora.
+  REPORTE.corteMs = Math.min(archivo.lastModified || Date.now(), Date.now());
+  REPORTE.corte = fechaISO(new Date(REPORTE.corteMs));
+  const faltan = COLUMNAS_REPORTE.some((c) => c.obligatoria && REPORTE.mapa[c.clave] === undefined);
+  if (faltan) pintarReporteColumnas(); else pintarReporteResumen();
+}
+
+function pintarReporteColumnas() {
+  const faltan = COLUMNAS_REPORTE.filter((c) => c.obligatoria && REPORTE.mapa[c.clave] === undefined);
+  const opciones = (sel) => '<option value="">— sin asignar —</option>' + REPORTE.cabeceras.map((h, i) =>
+    `<option value="${i}" ${sel === i ? 'selected' : ''}>${esc(h || `columna ${i + 1}`)}</option>`).join('');
+  $('#repCuerpo').innerHTML = `
+    <p class="modal-texto">${faltan.length
+      ? `No encontré ${faltan.map((c) => `«${c.etiqueta}»`).join(' ni ')} en el reporte. ` : ''}
+      Indica en qué columna viene cada dato.</p>
+    <div class="imp-mapeo">${COLUMNAS_REPORTE.map((c) => `
+      <div class="imp-campo">
+        <label for="rmap_${c.clave}">${c.obligatoria ? `<b>${c.etiqueta}</b>` : c.etiqueta}</label>
+        <select id="rmap_${c.clave}" data-clave="${c.clave}">${opciones(REPORTE.mapa[c.clave])}</select>
+      </div>`).join('')}
+    </div>
+    <div class="modal-acciones">
+      <button class="btn btn-ghost btn-sm" type="button" onclick="pintarReportePaso1()">Otro archivo</button>
+      <button class="btn btn-acento btn-sm" type="button" id="repSeguir">Ver qué cambia</button>
+    </div>`;
+  $$('#repCuerpo select[data-clave]').forEach((s) => s.addEventListener('change', () => {
+    if (s.value === '') delete REPORTE.mapa[s.dataset.clave];
+    else REPORTE.mapa[s.dataset.clave] = Number(s.value);
+  }));
+  $('#repSeguir').addEventListener('click', () => {
+    if (COLUMNAS_REPORTE.some((c) => c.obligatoria && REPORTE.mapa[c.clave] === undefined)) pintarReporteColumnas();
+    else pintarReporteResumen();
+  });
+}
+
+function pintarReporteResumen() {
+  // `.n` es la fila de la hoja (sinVacias). La cuenta es por si no viene.
+  const filas = REPORTE.filas.map((c, j) => leerFilaReporte(c, REPORTE.mapa, c.n || REPORTE.inicio + j + 2));
+  const a = REPORTE.analisis = analizarReporte(filas, REPORTE.corte, REPORTE.corteMs);
+  const conAgente = !!$('#pdMain');
+  const quien = (p) => `<b>${esc(p.cliente_nombre)}</b>${conAgente && p.agente_nombre ? ` · ${esc(p.agente_nombre)}` : ''}`
+    + ` · póliza ${esc(p.numero_poliza)}`;
+  const detalle = (f) => [f.folio && `folio ${esc(f.folio)}`, f.monto !== null && money(f.monto),
+    f.estatus && esc(f.estatus)].filter(Boolean).join(' · ');
+  const itemFila = (f) => `<li>${fechaCorta(f.recibo.fecha)} · ${quien(f.poliza)}`
+    + `${detalle(f) ? `<span class="rep-detalle">${detalle(f)}</span>` : ''}</li>`;
+  const seccion = (lista, titulo, { abierta = false, nota = '', clase = '', item = itemFila } = {}) => (lista.length ? `
+    <details class="imp-ayuda rep-seccion ${clase}" ${abierta ? 'open' : ''}>
+      <summary>${titulo} (${lista.length})</summary>
+      ${nota ? `<p class="rep-nota">${nota}</p>` : ''}
+      <ul class="imp-lista rep-lista">${lista.slice(0, 50).map(item).join('')}
+        ${lista.length > 50 ? `<li>…y ${lista.length - 50} más</li>` : ''}</ul>
+    </details>` : '');
+
+  // Las pólizas que no están en la cartera, una vez cada una aunque traigan
+  // varios recibos.
+  const fuera = [...new Map(a.fuera.map((f) => [clavePoliza(f.numero), f])).values()];
+  const cambioTxt = (c) => [
+    c.forma_pago !== c.p.forma_pago && `forma de pago: ${esc(c.p.forma_pago || 'sin dato')} → ${esc(c.forma_pago)}`,
+    c.cobro_automatico !== !!c.p.cobro_automatico && (c.cobro_automatico ? 'cargo automático: sí'
+      : c.fallo ? 'el cargo automático no pasó: vuelve a Cobranza' : 'ya no es cargo automático: la cobra el agente'),
+  ].filter(Boolean).join('; ');
+  const total = a.pagar.length + a.despagar.length + a.cambios.length;
+  const agentes = [...a.agentes.values()].filter(Boolean);
+
+  $('#repCuerpo').innerHTML = `
+    <div class="imp-resumen">
+      <div><b>${a.leidas.length}</b><span>recibos pendientes en el reporte</span></div>
+      <div><b>${a.leidas.length - a.fuera.length}</b><span>de pólizas de la cartera</span></div>
+      <div><b>${a.pagar.length}</b><span>se marcan como pagados</span></div>
+      <div class="${a.fallidos.length ? 'imp-malas' : ''}"><b>${a.fallidos.length}</b><span>cargos automáticos que no pasaron</span></div>
+    </div>
+
+    ${REPORTE.corte < hoyISO() ? `<p class="modal-texto rep-aviso"><i class="fas fa-circle-info"></i>
+      El reporte es del ${fechaLarga(REPORTE.corte)}: lo que venció después no se da por pagado.</p>` : ''}
+    ${conAgente && agentes.length ? `<p class="modal-texto rep-aviso"><i class="fas fa-circle-info"></i>
+      Trae recibos de ${agentes.map(esc).join(', ')}. De los demás agentes no se toca nada.</p>` : ''}
+
+    ${seccion(a.fallidos, 'Cargos automáticos que no pasaron', { abierta: true, clase: 'rep-alerta',
+      nota: 'Hasta que se paguen, estas pólizas salen en Cobranza como si no tuvieran cargo automático.' })}
+    ${seccion(a.pagar, 'Se marcan como pagados', { abierta: a.pagar.length <= 10,
+      nota: 'Ya vencieron y no vienen en el reporte.',
+      item: (r) => `<li>${fechaCorta(r.fecha)} · ${quien(r.poliza)}<span class="rep-detalle">recibo ${r.numero} de ${r.de}</span></li>` })}
+    ${seccion(a.despagar, 'Vuelven a la lista de cobranza', { abierta: true,
+      nota: 'Estaban marcados como pagados, pero la aseguradora todavía no los registra.' })}
+    ${seccion(a.cambios, 'Cambios en las pólizas', { abierta: true,
+      item: (c) => `<li>${quien(c.p)}<span class="rep-detalle">${cambioTxt(c)}</span></li>` })}
+    ${seccion(a.recientes, 'Se quedan como pagados', {
+      nota: 'El reporte los trae pendientes, pero se marcaron como pagados después de descargarlo.' })}
+    ${seccion(a.pendientes, 'Pendientes según el reporte')}
+    ${seccion(fuera, 'No están en la cartera', {
+      nota: 'Para que sus recibos salgan en Cobranza, agrégalas con «Importar de Excel».',
+      item: (f) => `<li>póliza ${esc(f.numero)}${f.cliente ? ` · ${esc(f.cliente)}` : ''}${f.ramo ? ` · ${esc(f.ramo)}` : ''}</li>` })}
+    ${seccion(a.sinRecibo, 'No se ubicó el recibo', {
+      item: (f) => `<li>${fechaCorta(f.desde)} · ${quien(f.poliza)}<span class="rep-detalle">${esc(f.motivo)}</span></li>` })}
+    ${seccion(a.cancelados, 'Cancelados', {
+      nota: 'La aseguradora los trae como cancelados. No se dan por pagados: revisa si la póliza sigue vigente.' })}
+    ${seccion(a.malas, 'Filas que no se pudieron leer', {
+      item: (m) => `<li><b>Fila ${m.fila}:</b> ${esc(m.errores.join('; '))}</li>` })}
+    ${a.conductosRaros.size ? `<p class="admin-nota"><i class="fas fa-circle-info"></i>
+      Conductos que no reconocí, y que no cambian nada: ${[...a.conductosRaros].map((c) => `«${esc(c)}»`).join(', ')}.</p>` : ''}
+
+    ${total ? '' : !a.leidas.length
+      ? `<p class="imp-error">No se pudo leer ninguna fila. Revisa en «Columnas» que «Periodo desde»
+          apunte a la columna de la fecha.</p>`
+      : a.fuera.length === a.leidas.length
+      ? `<p class="imp-error">Ninguna póliza del reporte está en la cartera. Súbela primero con
+          «Importar de Excel», en la pestaña Pólizas.</p>`
+      : '<p class="imp-ok"><i class="fas fa-circle-check"></i> Todo está al día: no hay nada que cambiar.</p>'}
+    <div class="modal-acciones">
+      <button class="btn btn-ghost btn-sm" type="button" onclick="pintarReportePaso1()">Otro archivo</button>
+      <button class="btn btn-ghost btn-sm" type="button" onclick="pintarReporteColumnas()">Columnas</button>
+      ${total ? `<button class="btn btn-acento btn-sm" type="button" id="repAplicar">
+        <i class="fas fa-check"></i> Guardar ${total} cambio${total === 1 ? '' : 's'}</button>` : ''}
+    </div>
+    <div id="repProgreso"></div>`;
+  const b = $('#repAplicar');
+  if (b) b.addEventListener('click', aplicarReporte);
+}
+
+async function aplicarReporte() {
+  const a = REPORTE.analisis;
+  const btn = $('#repAplicar');
+  const prog = $('#repProgreso');
+  if (!window.sbClient || !a) return;
+  btn.disabled = true;
+  btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Guardando…';
+  try {
+    // Las pólizas primero: la forma de pago decide qué recibos existen. Con
+    // `.select()`, porque un update que el RLS no deja pasar no da error.
+    for (const c of a.cambios) {
+      const { data, error } = await sbClient.from('polizas')
+        .update({ forma_pago: c.forma_pago, cobro_automatico: c.cobro_automatico })
+        .eq('id', c.p.id).select('id');
+      if (error) throw error;
+      if (!data || !data.length) {
+        throw Object.assign(new Error(`no tienes permiso para cambiar la póliza ${c.p.numero_poliza}`), { permiso: true });
+      }
+    }
+    for (const f of a.despagar) {
+      const { error } = await sbClient.from('recibos_pagados').delete()
+        .eq('poliza_id', f.poliza.id).eq('fecha_recibo', f.recibo.fecha);
+      if (error) throw error;
+    }
+    // Lo pagado, de una vez. Si alguien marcó uno entretanto, no choca.
+    if (a.pagar.length) {
+      const { error } = await sbClient.from('recibos_pagados')
+        .upsert(a.pagar.map((r) => ({ poliza_id: r.poliza.id, fecha_recibo: r.fecha })),
+                { onConflict: 'poliza_id,fecha_recibo', ignoreDuplicates: true });
+      if (error) throw error;
+    }
+    // Lo marcado a mano en esta visita ya no manda sobre lo que se guardó.
+    a.despagar.forEach((f) => PAGADOS_AQUI.delete(claveRecibo(f.poliza.id, f.recibo.fecha)));
+    a.cambios.forEach((c) => AUTOMATICOS_AQUI.delete(c.p.id));
+    prog.innerHTML = `<p class="imp-ok"><i class="fas fa-circle-check"></i> Listo. Lo marcado como
+      pagado se puede deshacer al pie de Cobranza.</p>`;
+    btn.innerHTML = 'Guardado';
+    await cargarCartera();
+    // Lo que esté a la vista: la pestaña Cobranza con su conteo y los bloques
+    // de «Mi día». Las demás pestañas no enseñan nada de lo que cambió.
+    repintarMiDia();
+    setTimeout(() => closeModal('modalReporte'), 1800);
+  } catch (e) {
+    console.error(e);
+    // Safari dice «Load failed» donde Chrome dice «Failed to fetch».
+    const sinRed = /failed to fetch|network|load failed/i.test(e.message || '');
+    const motivo = sinRed ? 'no hay conexión con el servidor' : (e.message || 'error desconocido');
+    // Reintentar sirve con la red, no con un permiso que falta.
+    prog.innerHTML = `<p class="imp-error">No se pudo guardar: ${esc(motivo)}.
+      ${e.permiso ? '' : 'Vuelve a intentarlo: lo que ya quedó guardado no se duplica.'}</p>`;
+    btn.disabled = false;
+    btn.innerHTML = 'Reintentar';
+  }
 }
 
 /* ===========================================================================

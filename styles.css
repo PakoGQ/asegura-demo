@@ -9169,7 +9169,9 @@ body.panel-page .vence-item { flex-direction: row; padding: .85rem 0; }
 /* ── Importador ── */
 .modal-ancho   { max-width: 780px; width: min(780px, calc(100vw - 2rem)); }
 .modal-texto   { color: var(--t2); font-size: .87rem; line-height: 1.6; margin: 0 0 1rem; }
-.modal-acciones{ display: flex; gap: .5rem; justify-content: flex-end; margin-top: 1.25rem; }
+/* `wrap`: en el celular «Otro archivo · Columnas · Guardar 6 cambios» no cabe
+   en una fila, y sin partirla el texto del último se salía del botón. */
+.modal-acciones{ display: flex; flex-wrap: wrap; gap: .5rem; justify-content: flex-end; margin-top: 1.25rem; }
 
 .imp-soltar {
   display: flex; flex-direction: column; align-items: center; gap: .5rem;
@@ -9177,7 +9179,8 @@ body.panel-page .vence-item { flex-direction: row; padding: .85rem 0; }
   background: var(--surface); cursor: pointer; transition: var(--transition);
   color: var(--t2); font-size: .9rem; font-weight: 600;
 }
-.imp-soltar:hover { border-color: var(--acento); color: var(--acento-dk); background: #fff7f4; }
+/* `.imp-encima`: con un archivo arrastrado encima, igual que al pasar el ratón. */
+.imp-soltar:hover, .imp-soltar.imp-encima { border-color: var(--acento); color: var(--acento-dk); background: #fff7f4; }
 .imp-soltar i { font-size: 1.8rem; color: var(--acento); }
 
 .imp-ayuda { margin-top: 1rem; border-top: 1px solid var(--border); padding-top: .8rem; }
@@ -9217,6 +9220,27 @@ body.panel-page .vence-item { flex-direction: row; padding: .85rem 0; }
   .imp-mapeo   { grid-template-columns: 1fr; }
   .imp-resumen { grid-template-columns: 1fr 1fr; }
 }
+
+/* ── Reporte de pólizas pendientes ── */
+/* En Cobranza, la invitación a subir el reporte de la aseguradora. */
+.cobranza-reporte {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: .6rem 1rem; margin: 0 0 1rem; padding: .7rem .9rem;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md);
+  font-size: .84rem; line-height: 1.5; color: var(--t2);
+}
+.cobranza-reporte > span > i { color: var(--acento); margin-right: .4rem; }
+
+/* El resumen antes de guardar: un grupo plegable por tipo de cambio. Las
+   listas largas se desplazan dentro del grupo, no empujan los botones. */
+.rep-aviso { margin: 0 0 .6rem; font-size: .82rem; }
+.rep-aviso i { color: var(--acento); margin-right: .3rem; }
+.rep-seccion { margin-top: .6rem; padding-top: .6rem; }
+.rep-alerta summary { color: var(--red); }
+.rep-nota { margin: .5rem 0 0; font-size: .8rem; color: var(--t3); line-height: 1.5; }
+.rep-lista { line-height: 1.45; max-height: 260px; overflow-y: auto; margin: .5rem 0 .2rem; }
+.rep-lista li { margin-bottom: .45rem; }
+.rep-detalle { display: block; font-size: .78rem; color: var(--t3); }
 
 /* ── Clientes y Actividad ── */
 .cli-barra   { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
