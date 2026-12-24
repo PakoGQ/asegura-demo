@@ -6295,10 +6295,13 @@ function pintarReporteResumen() {
 
   $('#repCuerpo').innerHTML = `
     <div class="imp-resumen">
-      <div><b>${a.leidas.length}</b><span>recibos pendientes en el reporte</span></div>
+      <div><b>${a.leidas.length}</b><span>${a.leidas.length === 1
+        ? 'recibo pendiente en el reporte' : 'recibos pendientes en el reporte'}</span></div>
       <div><b>${a.leidas.length - a.fuera.length}</b><span>de pólizas de la cartera</span></div>
-      <div><b>${a.pagar.length}</b><span>se marcan como pagados</span></div>
-      <div class="${a.fallidos.length ? 'imp-malas' : ''}"><b>${a.fallidos.length}</b><span>cargos automáticos que no pasaron</span></div>
+      <div><b>${a.pagar.length}</b><span>${a.pagar.length === 1
+        ? 'se marca como pagado' : 'se marcan como pagados'}</span></div>
+      <div class="${a.fallidos.length ? 'imp-malas' : ''}"><b>${a.fallidos.length}</b><span>${a.fallidos.length === 1
+        ? 'cargo automático que no pasó' : 'cargos automáticos que no pasaron'}</span></div>
     </div>
 
     ${REPORTE.corte < hoyISO() ? `<p class="modal-texto rep-aviso"><i class="fas fa-circle-info"></i>
