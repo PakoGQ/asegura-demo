@@ -9153,6 +9153,11 @@ body.panel-page .vence-item { flex-direction: row; padding: .85rem 0; }
 .recibo-listo .cita-fecha,
 .recibo-listo .cita-cuerpo > strong,
 .recibo-listo .table-sub { opacity: .55; }
+/* Monto · folio del reporte de la aseguradora, debajo de la póliza. El
+   monto, en el color del texto: es la cifra que se cobra. */
+.recibo-datos { margin-top: .15rem; }
+.recibo-monto { color: var(--t1); font-size: .84rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.recibo-datos .pill { margin-left: .3rem; vertical-align: 1px; }
 /* Pies de Cobranza: lo que no sale en la lista y se puede regresar —los
    recibos ya marcados como pagados y las pólizas con cargo automático—,
    cada uno con su «Deshacer» o «Quitar». */

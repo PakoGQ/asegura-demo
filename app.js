@@ -4494,8 +4494,12 @@ function initPostular() {
 // la aseguradora no deshace una marca hecha después de descargarlo.
 // `recibosOk` dice si esa tabla existe: sin ella, Cobranza enseña los recibos
 // pero no deja marcarlos.
+// `datos`: con la misma clave, lo que dijo el reporte de la aseguradora de
+// cada recibo —monto, folio, estatus— (db/16_recibos_reporte.sql). `datosOk`
+// dice si esa tabla existe: sin ella, el reporte no guarda montos.
 const CARTERA = { polizas: [], oportunidades: [], cargado: false, error: '',
-                  pagados: new Set(), pagadosEn: new Map(), recibosOk: false };
+                  pagados: new Set(), pagadosEn: new Map(), recibosOk: false,
+                  datos: new Map(), datosOk: false };
 
 const OPORTUNIDAD_ETIQUETA = {
   cross_sell:           { txt: 'Venta cruzada',      clase: 'pill-ok'   },
@@ -4571,16 +4575,21 @@ function mensajeRenovacion(p) {
 /* El de un recibo. Si ya venció no promete una fecha límite: el plazo para
    pagarlo depende del producto (ver DIAS_GRACIA) y el agente no lo tiene a la
    mano. Pregunta, porque el «pagado» de aquí es el que se marcó a mano y el
-   cliente pudo haber pagado sin que nadie lo anotara. */
+   cliente pudo haber pagado sin que nadie lo anotara.
+   El monto va solo si lo dio el reporte de la aseguradora: no se calcula de
+   la prima anual, porque el pago fraccionado lleva recargo y el cliente
+   pagaría una cifra distinta de la del mensaje. */
 function mensajeCobro(r) {
   const p = r.poliza;
   const { saludo, que, poliza, remite } = partesMensaje(p);
+  const d = datosRecibo(r);
+  const monto = d && d.monto !== null ? ` por ${montoRecibo(d.monto, d.moneda)}` : '';
   const cierre = remite
     ? `${p.agente_nombre}, quien lleva tu póliza, te puede ayudar con el pago. ¿Te parece si te contacta?`
     : diasPara(r.fecha) < 0
       ? '¿Me confirmas si ya quedó pagado? Si no, te ayudo con el pago para que tu póliza no se cancele.'
       : 'Si ya lo pagaste, ignora este mensaje; si necesitas ayuda con el pago, aquí estoy.';
-  return `${saludo}Te escribo porque el recibo de ${que}${poliza} ${cuandoVence(r.fecha)}. ${cierre}`;
+  return `${saludo}Te escribo porque el recibo de ${que}${poliza}${monto} ${cuandoVence(r.fecha)}. ${cierre}`;
 }
 
 const textoUltimoContacto = (f) => {
@@ -4763,10 +4772,12 @@ function irASeccion(sec, pestana) {
    primera contratación y no la de esta vigencia. La anual no tiene más recibo
    que la renovación, que ya está en «Por vencer».
 
-   Lo único que se guarda es qué recibo ya se pagó (`recibos_pagados`,
-   db/15_recibos.sql). Lo marca a mano el agente o el Director mientras no
-   haya un reporte de la aseguradora. Las pólizas con cargo automático no
-   salen: se cobran solas, y marcarlas es un clic por póliza, no uno al mes.
+   Lo que se guarda es lo que no se calcula: qué recibo ya se pagó
+   (`recibos_pagados`, db/15_recibos.sql), que se marca a mano o con el
+   reporte «Pólizas pendientes» de la aseguradora (sección 20), y lo que ese
+   reporte dice de cada recibo: monto, folio y estatus (`recibos_reporte`,
+   db/16_recibos_reporte.sql). Las pólizas con cargo automático no salen: se
+   cobran solas, y marcarlas es un clic por póliza, no uno al mes.
 
    Un recibo vencido sigue a la vista DIAS_GRACIA días. Si el contrato no fija
    otro plazo, la ley da 30 días naturales para pagarlo (art. 40 de la Ley
@@ -4781,6 +4792,40 @@ const PAGADOS_AQUI = new Set();
 const AUTOMATICOS_AQUI = new Set();
 
 const claveRecibo = (polizaId, fecha) => `${polizaId}|${fecha}`;
+
+// Lo que dijo el reporte de la aseguradora de este recibo, si lo hay.
+const datosRecibo = (r) => CARTERA.datos.get(claveRecibo(r.poliza.id, r.fecha)) || null;
+
+/* El monto de un recibo, con centavos: es lo que el cliente va a pagar, y
+   «$1,542» no es «$1,541.67» (el `money()` de las primas redondea). La
+   moneda la dice el reporte (`monedaDe`). Se lee igual en la lista y dentro
+   del mensaje: «por $1,541.67», «por 820.50 dólares». */
+function montoRecibo(n, moneda) {
+  const cifra = Number(n).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return moneda === 'USD' ? `${cifra} dólares` : moneda === 'UDI' ? `${cifra} UDIS` : '$' + cifra;
+}
+
+// El estatus del reporte que vale la pena enseñar junto al recibo. «Pendiente»
+// no: es lo que dice la lista entera.
+const ESTATUS_RECIBO_REPORTE = {
+  rechazado: { txt: 'Cargo rechazado', clase: 'pill-err' },
+  cancelado: { txt: 'Cancelado por la aseguradora', clase: 'pill-off' },
+};
+
+/* Monto · folio, y el estatus si dice algo, debajo de la póliza. Solo lo que
+   trajo el reporte: un recibo sin él se queda como estaba. La fecha del
+   reporte va en el `title`, para quien pase el ratón por encima. */
+function lineaDatosRecibo(r) {
+  const d = datosRecibo(r);
+  if (!d) return '';
+  const e = ESTATUS_RECIBO_REPORTE[estadoEnReporte(d.estatus)];
+  const texto = [d.monto !== null && `<b class="recibo-monto">${montoRecibo(d.monto, d.moneda)}</b>`,
+    d.folio && `folio ${esc(d.folio)}`].filter(Boolean).join(' · ');
+  if (!texto && !e) return '';
+  const del = d.fechaReporte ? ` del ${fechaLarga(fechaISO(new Date(d.fechaReporte)))}` : '';
+  return `<span class="table-sub recibo-datos" title="Según el reporte de la aseguradora${del}">${texto}`
+    + `${e ? ` <span class="pill ${e.clase} pill-sm">${e.txt}</span>` : ''}</span>`;
+}
 
 // Fecha local + n meses, con el día recortado al último del mes: un mes antes
 // del 31 de marzo es el 28 (o 29) de febrero, no el 3 de marzo.
@@ -4913,6 +4958,7 @@ function itemRecibo(r, conAgente) {
       <strong>${esc(p.cliente_nombre)}</strong>
       <span class="table-sub">${conAgente && p.agente_nombre ? `${esc(p.agente_nombre)} · ` : ''}${esc((RAMOS[p.ramo] || {}).label || p.ramo)} ·
         <span class="vence-poliza">póliza ${esc(p.numero_poliza)}</span> · ${esc(p.forma_pago)}, recibo ${r.numero} de ${r.de}</span>
+      ${lineaDatosRecibo(r)}
       ${accionesRecibo(r)}
     </div>
   </li>`;
@@ -4958,11 +5004,11 @@ function cuerpoCobranza(conAgente) {
           ? 'Este recibo ya está marcado como pagado; si fue por error'
           : `Estos ${pagados.length} recibos ya están marcados como pagados; si alguno fue por error`},
         «Deshacer» lo regresa a la lista:</p>
-      <ul>${pagados.map((r) => `<li>
-        <span>${fechaCorta(r.fecha)} · ${quien(r.poliza)}</span>
+      <ul>${pagados.map((r) => { const d = datosRecibo(r); return `<li>
+        <span>${fechaCorta(r.fecha)} · ${quien(r.poliza)}${d && d.monto !== null ? ` · ${montoRecibo(d.monto, d.moneda)}` : ''}</span>
         <button class="btn btn-ghost btn-sm" type="button" data-recibo-accion="despagar"
                 data-poliza="${esc(r.poliza.id)}" data-fecha="${esc(r.fecha)}">Deshacer</button>
-      </li>`).join('')}</ul>
+      </li>`; }).join('')}</ul>
     </div>` : ''}
     ${automaticas.length ? `<div class="cobranza-pie">
       <p class="admin-nota"><i class="fas fa-credit-card"></i>
@@ -5058,6 +5104,43 @@ async function leerRecibosPagados() {
   }
 }
 
+/* PostgREST corta cada respuesta en 1,000 filas (el «Max rows» de Supabase)
+   y no avisa: la lista llega completa en apariencia. Lo que puede pasar de
+   ahí se pide por páginas. La consulta va ordenada, o las páginas se pisan. */
+async function leerPaginado(consulta, tam = 1000) {
+  const filas = [];
+  for (let desde = 0; ; desde += tam) {
+    const { data, error } = await consulta().range(desde, desde + tam - 1);
+    if (error) throw error;
+    filas.push(...(data || []));
+    if (!data || data.length < tam) return filas;
+  }
+}
+
+/* Monto, folio y estatus de los recibos, desde el más viejo que se enseña y
+   sin tope hacia adelante: el reporte trae también los que aún no vencen, y
+   para saber si uno cambió hay que tener lo guardado. Cada póliza tiene a lo
+   sumo doce. Nunca lanza: sin la tabla (falta db/16_recibos_reporte.sql), la
+   cartera carga igual y el reporte no guarda montos. */
+async function leerRecibosReporte() {
+  try {
+    const filas = await leerPaginado(() => sbClient.from('recibos_reporte')
+      .select('poliza_id, fecha_recibo, folio, monto, moneda, estatus, fecha_reporte')
+      .gte('fecha_recibo', diasDesde(-DIAS_GRACIA))
+      .order('poliza_id').order('fecha_recibo'));
+    CARTERA.datos = new Map(filas.map((r) => [claveRecibo(r.poliza_id, String(r.fecha_recibo).slice(0, 10)), {
+      folio: r.folio || '', estatus: r.estatus || '',
+      monto: r.monto === null || r.monto === undefined ? null : Number(r.monto), moneda: r.moneda || null,
+      fechaReporte: Date.parse(r.fecha_reporte) || 0,
+    }]));
+    CARTERA.datosOk = true;
+  } catch (e) {
+    CARTERA.datos = new Map();
+    CARTERA.datosOk = false;
+    console.warn('Montos de los recibos (¿falta db/16_recibos_reporte.sql?):', e.message || e);
+  }
+}
+
 async function cargarCartera() {
   if (!window.sbClient) { CARTERA.error = 'Sin conexión a la base.'; CARTERA.cargado = true; return; }
   try {
@@ -5067,6 +5150,7 @@ async function cargarCartera() {
       // nueva / en_proceso / ganada / descartada; no existe 'abierta'.
       sbClient.from('v_oportunidades_detalle').select('*').in('estatus', ['nueva', 'en_proceso']),
       leerRecibosPagados(),   // no lanza: sin su tabla, la cartera carga igual
+      leerRecibosReporte(),   // tampoco
     ]);
     if (pol.error) throw pol.error;
     if (opo.error) throw opo.error;
@@ -5963,6 +6047,9 @@ function entrarACartera(repintar) {
      en Cobranza hasta que se pague: esconderla ahí sería lo peor.
    · La forma de pago real, por el largo del periodo de cada recibo. Una póliza
      importada sin forma de pago se toma como anual y nunca tendría recibos.
+   · Monto, folio y estatus de cada recibo (db/16_recibos_reporte.sql), para
+     Cobranza y el mensaje de cobro. Solo lo que cambió, y un reporte más
+     viejo no pisa lo que guardó uno más nuevo.
 
    Las fechas de los recibos se siguen calculando (sección de cobranza): cada
    fila se empata con el recibo calculado más cercano a su «Periodo desde».
@@ -6030,6 +6117,52 @@ function cargoAutomaticoDe(txt) {
   return null;
 }
 
+/* El monto de una celda del reporte: «$9,781.37 MXN» → 9781.37. La primera
+   cifra que aparezca, sin las comas de miles; las letras no cuentan (con el
+   `aNumero` de la cartera, «$1,234.00 M.N.» daba «1234.00..», que no es un
+   número). Un signo de menos o un paréntesis antes de la cifra la hacen
+   negativa. */
+function montoDe(txt) {
+  const s = String(txt ?? '').replace(/,/g, '');
+  const m = s.match(/\d+(\.\d+)?/);
+  if (!m) return null;
+  return /[-(]/.test(s.slice(0, m.index)) ? -Number(m[0]) : Number(m[0]);
+}
+
+/* La moneda del monto, por lo que trae escrito. Sin letras, en pesos: así
+   llega una celda de número. Una que no se reconoce devuelve null y el monto
+   no se guarda: un recibo en dólares no puede salir en el mensaje al cliente
+   como si fuera en pesos. */
+function monedaDe(txt) {
+  const letras = normaliza(txt).replace(/[^a-z]+/g, ' ').trim();
+  if (!letras) return 'MXN';
+  if (/\b(usd|us|dls|dlls|dll|dolar|dolares)\b/.test(letras)) return 'USD';
+  if (/\budis?\b/.test(letras)) return 'UDI';
+  if (/\b(mxn|mxp|mn|m n|pesos?)\b/.test(letras)) return 'MXN';
+  return null;
+}
+
+/* Lo que se guarda de una fila del reporte (db/16_recibos_reporte.sql). El
+   monto, solo con su moneda y si es positivo: uno negativo es una
+   devolución, no un recibo por cobrar. Sin nada que guardar, null. */
+function datoDeFila(f) {
+  const monto = f.monto !== null && f.monto > 0 && f.moneda ? Math.round(f.monto * 100) / 100 : null;
+  const d = { folio: f.folio || '', estatus: f.estatus || '', monto, moneda: monto === null ? null : f.moneda };
+  return d.folio || d.estatus || d.monto !== null ? d : null;
+}
+const mismoDato = (a, b) => a.folio === b.folio && a.estatus === b.estatus && a.moneda === b.moneda
+  && (a.monto === null || b.monto === null ? a.monto === b.monto
+    : Math.round(a.monto * 100) === Math.round(b.monto * 100));
+
+// Qué se guarda de los recibos, dicho con lo que de verdad trae el reporte:
+// «el monto y el folio», «el monto»… Sin columna de folio no se promete folio.
+function queDatosReporte(datos) {
+  const monto = datos.some((d) => d.monto !== null);
+  const folio = datos.some((d) => d.folio);
+  return { monto, folio, plural: monto && folio,
+    texto: [monto && 'el monto', folio && 'el folio'].filter(Boolean).join(' y ') || 'el estatus' };
+}
+
 // La forma de pago, por los días que cubre el recibo.
 function formaPagoDePeriodo(desde, hasta) {
   if (!desde || !hasta) return null;
@@ -6072,8 +6205,11 @@ function leerFilaReporte(celdas, mapa, nFila) {
   if (!numero) errores.push('sin número de póliza');
   if (!desde) errores.push(`«Periodo desde» no es una fecha: «${v('desde') || 'vacío'}»`);
   return { fila: nFila, ok: !errores.length, errores, numero, desde, hasta: aFechaISO(v('hasta')),
-    folio: v('folio'), estatus: v('estatus'), monto: aNumero(v('monto')), conducto: v('conducto'),
-    cliente: v('cliente'), ramo: v('ramo') };
+    // Con el mismo tope que la base (db/16): más que eso no es un folio ni un
+    // estatus, es basura del archivo.
+    folio: v('folio').slice(0, 60), estatus: v('estatus').slice(0, 80),
+    monto: montoDe(v('monto')), moneda: monedaDe(v('monto')), montoTexto: v('monto'),
+    conducto: v('conducto'), cliente: v('cliente'), ramo: v('ramo') };
 }
 
 /* Lo que el reporte cambia en la cartera, sin tocar nada todavía. `corte` es
@@ -6082,7 +6218,8 @@ function leerFilaReporte(celdas, mapa, nFila) {
 function analizarReporte(filas, corte, corteMs) {
   const res = { leidas: filas.filter((f) => f.ok), malas: filas.filter((f) => !f.ok),
     fuera: [], sinRecibo: [], pendientes: [], fallidos: [], cancelados: [],
-    pagar: [], despagar: [], recientes: [], cambios: [], conductosRaros: new Set(), agentes: new Map() };
+    pagar: [], despagar: [], recientes: [], cambios: [], datos: [],
+    conductosRaros: new Set(), agentes: new Map() };
 
   const porClave = new Map();
   CARTERA.polizas.forEach((p) => {
@@ -6102,6 +6239,7 @@ function analizarReporte(filas, corte, corteMs) {
   const porCobrar = new Set();                   // claves de recibo que el reporte trae pendientes
   const cancelados = new Set();                  // ni pagados ni por cobrar: no se tocan
   const conForma = new Map();                    // id → la póliza con la forma de pago del reporte
+  const filaDeRecibo = new Map();                // clave de recibo → la fila que da su monto y folio
   dePoliza.forEach(({ p, filas: fs }) => {
     res.agentes.set(p.agente_id, p.agente_nombre || '');
     // La forma de pago se corrige si todas las filas con periodo dicen lo
@@ -6117,6 +6255,13 @@ function analizarReporte(filas, corte, corteMs) {
       f.recibo = reciboDeFila(q, f.desde);
       if (!f.recibo) { f.motivo = motivoSinRecibo(q, f); res.sinRecibo.push(f); return; }
       const k = claveRecibo(p.id, f.recibo.fecha);
+      // Si dos filas caen en el mismo recibo —un endoso a media vigencia, por
+      // ejemplo—, el monto y el folio son los de la más cercana a su fecha: la
+      // del recibo de siempre empieza justo ese día.
+      const otra = filaDeRecibo.get(k);
+      if (!otra || Math.abs(diasEntre(f.recibo.fecha, f.desde)) < Math.abs(diasEntre(otra.recibo.fecha, otra.desde))) {
+        filaDeRecibo.set(k, f);
+      }
       if (f.estado === 'cancelado') { cancelados.add(k); res.cancelados.push(f); return; }
       // Uno que el reporte da por pagado se queda fuera de `porCobrar`, y si
       // ya venció se marca abajo con los demás pagados.
@@ -6158,8 +6303,21 @@ function analizarReporte(filas, corte, corteMs) {
     ((CARTERA.pagadosEn.get(k) || 0) > corteMs ? res.recientes : res.despagar).push(f);
   });
 
+  // Monto, folio y estatus, para Cobranza y el mensaje de cobro: solo lo que
+  // cambió, y nunca encima de lo que guardó un reporte más nuevo. Sin la
+  // tabla (db/16) no hay dónde guardarlos y no cuentan como cambio.
+  if (CARTERA.datosOk) {
+    filaDeRecibo.forEach((f, k) => {
+      const nuevo = datoDeFila(f);
+      const guardado = CARTERA.datos.get(k);
+      if (!nuevo || (guardado && (guardado.fechaReporte > corteMs || mismoDato(guardado, nuevo)))) return;
+      res.datos.push({ ...nuevo, poliza: f.poliza, fecha: f.recibo.fecha });
+    });
+  }
+
   const porFecha = (a, b) => (a.fecha || a.recibo.fecha).localeCompare(b.fecha || b.recibo.fecha);
-  [res.pendientes, res.fallidos, res.despagar, res.recientes, res.cancelados, res.pagar].forEach((l) => l.sort(porFecha));
+  [res.pendientes, res.fallidos, res.despagar, res.recientes, res.cancelados, res.pagar, res.datos]
+    .forEach((l) => l.sort(porFecha));
   return res;
 }
 
@@ -6201,6 +6359,8 @@ function pintarReportePaso1() {
         <li>Uno que sí viene se debe, aunque esté marcado como pagado.</li>
         <li>El conducto dice quién cobra: «Banco» es cargo automático; «Intermediario», ${cobra}.</li>
         <li>El periodo de cada recibo corrige la forma de pago si en la cartera está distinta.</li>
+        <li>El monto y el folio de cada recibo se guardan: salen en Cobranza, y el monto, en el
+          mensaje de cobro.</li>
       </ul>
       <p class="modal-texto">Antes de guardar nada, te enseña qué va a cambiar.</p>
     </details>
@@ -6270,7 +6430,9 @@ function pintarReporteResumen() {
   const conAgente = !!$('#pdMain');
   const quien = (p) => `<b>${esc(p.cliente_nombre)}</b>${conAgente && p.agente_nombre ? ` · ${esc(p.agente_nombre)}` : ''}`
     + ` · póliza ${esc(p.numero_poliza)}`;
-  const detalle = (f) => [f.folio && `folio ${esc(f.folio)}`, f.monto !== null && money(f.monto),
+  // El monto como se guardará; si la moneda no se reconoce, tal cual viene.
+  const detalle = (f) => [f.folio && `folio ${esc(f.folio)}`,
+    f.monto !== null && (f.moneda ? montoRecibo(f.monto, f.moneda) : esc(f.montoTexto)),
     f.estatus && esc(f.estatus)].filter(Boolean).join(' · ');
   const itemFila = (f) => `<li>${fechaCorta(f.recibo.fecha)} · ${quien(f.poliza)}`
     + `${detalle(f) ? `<span class="rep-detalle">${detalle(f)}</span>` : ''}</li>`;
@@ -6292,6 +6454,15 @@ function pintarReporteResumen() {
   ].filter(Boolean).join('; ');
   const total = a.pagar.length + a.despagar.length + a.cambios.length;
   const agentes = [...a.agentes.values()].filter(Boolean);
+  const q = queDatosReporte(a.datos);
+  const avisoDatos = a.datos.length
+    ? `${q.plural ? 'Se guardan' : 'Se guarda'} ${q.texto} de ${a.datos.length === 1
+        ? 'un recibo' : `${a.datos.length} recibos`}, para Cobranza${q.monto ? ' y el mensaje de cobro' : ''}.`
+    // Sin la tabla (db/16 sin correr) los datos se ven aquí y se pierden: se dice.
+    : !CARTERA.datosOk && window.sbClient && a.leidas.some((f) => f.recibo && datoDeFila(f))
+    ? 'Los montos y folios todavía no se pueden guardar: falta un paso en la base de datos.'
+    : '';
+  const etiquetaDatos = [q.monto && 'montos', q.folio && 'folios'].filter(Boolean).join(' y ') || 'estatus';
 
   $('#repCuerpo').innerHTML = `
     <div class="imp-resumen">
@@ -6308,6 +6479,7 @@ function pintarReporteResumen() {
       El reporte es del ${fechaLarga(REPORTE.corte)}: lo que venció después no se da por pagado.</p>` : ''}
     ${conAgente && agentes.length ? `<p class="modal-texto rep-aviso"><i class="fas fa-circle-info"></i>
       Trae recibos de ${agentes.map(esc).join(', ')}. De los demás agentes no se toca nada.</p>` : ''}
+    ${avisoDatos ? `<p class="modal-texto rep-aviso"><i class="fas fa-circle-info"></i> ${avisoDatos}</p>` : ''}
 
     ${seccion(a.fallidos, 'Cargos automáticos que no pasaron', { abierta: true, clase: 'rep-alerta',
       nota: 'Hasta que se paguen, estas pólizas salen en Cobranza como si no tuvieran cargo automático.' })}
@@ -6333,7 +6505,7 @@ function pintarReporteResumen() {
     ${a.conductosRaros.size ? `<p class="admin-nota"><i class="fas fa-circle-info"></i>
       Conductos que no reconocí, y que no cambian nada: ${[...a.conductosRaros].map((c) => `«${esc(c)}»`).join(', ')}.</p>` : ''}
 
-    ${total ? '' : !a.leidas.length
+    ${total || a.datos.length ? '' : !a.leidas.length
       ? `<p class="imp-error">No se pudo leer ninguna fila. Revisa en «Columnas» que «Periodo desde»
           apunte a la columna de la fecha.</p>`
       : a.fuera.length === a.leidas.length
@@ -6343,8 +6515,9 @@ function pintarReporteResumen() {
     <div class="modal-acciones">
       <button class="btn btn-ghost btn-sm" type="button" onclick="pintarReportePaso1()">Otro archivo</button>
       <button class="btn btn-ghost btn-sm" type="button" onclick="pintarReporteColumnas()">Columnas</button>
-      ${total ? `<button class="btn btn-acento btn-sm" type="button" id="repAplicar">
-        <i class="fas fa-check"></i> Guardar ${total} cambio${total === 1 ? '' : 's'}</button>` : ''}
+      ${total || a.datos.length ? `<button class="btn btn-acento btn-sm" type="button" id="repAplicar">
+        <i class="fas fa-check"></i> ${total ? `Guardar ${total} cambio${total === 1 ? '' : 's'}`
+          : `Guardar ${etiquetaDatos}`}</button>` : ''}
     </div>
     <div id="repProgreso"></div>`;
   const b = $('#repAplicar');
@@ -6382,11 +6555,26 @@ async function aplicarReporte() {
                 { onConflict: 'poliza_id,fecha_recibo', ignoreDuplicates: true });
       if (error) throw error;
     }
+    // Monto, folio y estatus, al final: no cambian qué se cobra, y si esto
+    // falla, lo demás ya quedó. Sin `ignoreDuplicates`: el reporte nuevo
+    // actualiza la fila (`on conflict do update`), y lo que guardó uno más
+    // nuevo ya lo quitó analizarReporte.
+    if (a.datos.length) {
+      const fecha_reporte = new Date(REPORTE.corteMs).toISOString();
+      const { error } = await sbClient.from('recibos_reporte')
+        .upsert(a.datos.map((d) => ({ poliza_id: d.poliza.id, fecha_recibo: d.fecha, folio: d.folio || null,
+          monto: d.monto, moneda: d.moneda, estatus: d.estatus || null, fecha_reporte })),
+                { onConflict: 'poliza_id,fecha_recibo' });
+      if (error) throw error;
+    }
     // Lo marcado a mano en esta visita ya no manda sobre lo que se guardó.
     a.despagar.forEach((f) => PAGADOS_AQUI.delete(claveRecibo(f.poliza.id, f.recibo.fecha)));
     a.cambios.forEach((c) => AUTOMATICOS_AQUI.delete(c.p.id));
-    prog.innerHTML = `<p class="imp-ok"><i class="fas fa-circle-check"></i> Listo. Lo marcado como
-      pagado se puede deshacer al pie de Cobranza.</p>`;
+    const q = queDatosReporte(a.datos);
+    const listo = [a.pagar.length && 'Lo marcado como pagado se puede deshacer al pie de Cobranza.',
+      a.datos.length && `${q.texto[0].toUpperCase()}${q.texto.slice(1)} de cada recibo ya ${q.plural ? 'salen' : 'sale'} en Cobranza.`,
+    ].filter(Boolean).join(' ');
+    prog.innerHTML = `<p class="imp-ok"><i class="fas fa-circle-check"></i> Listo.${listo ? ' ' + listo : ''}</p>`;
     btn.innerHTML = 'Guardado';
     await cargarCartera();
     // Lo que esté a la vista: la pestaña Cobranza con su conteo y los bloques
